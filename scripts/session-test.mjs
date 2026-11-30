@@ -56,7 +56,12 @@ try {
   assert.equal(me.profile.name,'Student One','custom header wins over valid bearer and cookie'); assertions++;
   await expect('posts',{cookie:fresh.cookie,token:old,authorization:'Bearer '+fresh.token},401);
   await expect('posts',{cookie:fresh.cookie,token:'invalid'},401);
-  await expect('posts',{cookie:fresh.cookie,authorization:'Bearer invalid'},401);
+  // A non-token Authorization (hosting gateway identity JWT) must be ignored, not fatal:
+  // the gateway injects/rewrites Authorization on every request, public ones included.
+  await expect('posts',{cookie:fresh.cookie,authorization:'Bearer invalid'});
+  await expect('status',{cookie:fresh.cookie,authorization:'Bearer eyJhbGciOiJIUzI1NiJ9.platform.payload'});
+  // A 64-hex Authorization that is not a live session still fails closed (no cookie fallback).
+  await expect('posts',{cookie:fresh.cookie,authorization:'Bearer '+old},401);
   await expect('posts?token='+fresh.token,{},401);
   await expect('posts',{},401);
   await expect('posts',{token:a.token},401);
@@ -174,5 +179,14 @@ try {
   assert.equal((await call('login',{view:'admin',headers:ownerHeaders,data:{student:'owner',password:rotatedOwner}})).status,200); assertions++;
   db.prepare('UPDATE sessions SET expires=0 WHERE token=?').run(b.hash);
   await expect('posts',{token:b.token},401);
+  // A real hosting gateway injects its own Authorization (identity JWT) on every request
+  // and may rewrite ours; app auth must keep working through X-Campus-Token / cookie.
+  const gatewayJwt='Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig';
+  await expect('me',{token:rotateOwner.token,authorization:gatewayJwt,headers:ownerHeaders});
+  const gatewayLogin=await call('login',{authorization:gatewayJwt,data:{student:'s2',password}});
+  assert.equal(gatewayLogin.status,200,'gateway Authorization must not block login'); assertions++;
+  const gatewaySession=(await gatewayLogin.json()).session;
+  await expect('me',{token:gatewaySession,authorization:gatewayJwt});
+  await expect('logout',{token:gatewaySession,data:{}});
   console.log(`PASS: ${assertions} real-worker session assertions; SQLite :memory: + in-memory R2; no persistent data touched.`);
 } finally { db.close(); }
