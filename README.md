@@ -26,3 +26,17 @@
 - `.env`、私钥、部署令牌。
 
 公开仓库前请再确认：`git status --short` 中不出现上述文件；文档与脚本里不写线上域名、分享码、真实姓名或线上密码。
+
+## 协作流程（所有改动走 Pull Request）
+
+直接推 `main` 的例外只有仓库初始化。之后每次改动：
+
+```
+git switch main && git pull
+git switch -c feat/简短说明
+# 改代码 → node scripts/session-test.mjs → node scripts/build.mjs
+git commit -am "说明本次改动"
+node scripts/pr.mjs "PR 标题" --body "改动说明与验证结果"
+```
+
+`scripts/pr.mjs` 会推送当前分支、创建 PR，并在检查通过后压缩合并到 `main`；加 `--no-merge` 则只开 PR 等待评审。凭据取自本机 git 凭据管理器，不写入仓库。约定细节见 [AGENTS.md](AGENTS.md)。
