@@ -30,7 +30,11 @@ async function login(student,options={}) {
   assert.match(token,/^[a-f0-9]{64}$/); assertions++;
   const cookieName=admin?'campus_admin':'campus_session';
   assert.ok(response.headers.get('set-cookie').includes(cookieName+'='+token)); assertions++;
-  assert.match(response.headers.get('set-cookie'),/HttpOnly; Secure; SameSite=Strict/); assertions++;
+  assert.match(response.headers.get('set-cookie'),/HttpOnly; Secure; SameSite=Lax/); assertions++;
+  // http origin (local dev) must still be able to store the cookie: no Secure attribute there.
+  const insecure=await worker.fetch(new Request('http://localhost/api/login',{method:'POST',headers:new Headers({'Content-Type':'application/json',Origin:'http://localhost','X-Campus-View':'student'}),body:JSON.stringify({student:'s2',password})}),env);
+  const insecureCookie=insecure.headers.get('set-cookie');
+  assert.ok(insecureCookie); assert.doesNotMatch(insecureCookie,/Secure/); assertions+=2;
   const hash=Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(token))).toString('hex');
   const table=admin?'admin_sessions':'sessions';
   const row=db.prepare(`SELECT expires FROM ${table} WHERE token=?`).get(hash);
@@ -183,10 +187,10 @@ try {
   // and may rewrite ours; app auth must keep working through X-Campus-Token / cookie.
   const gatewayJwt='Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig';
   await expect('me',{token:rotateOwner.token,authorization:gatewayJwt,headers:ownerHeaders});
-  const gatewayLogin=await call('login',{authorization:gatewayJwt,data:{student:'s2',password}});
+  const gatewayLogin=await call('login',{view:'admin',headers:ownerHeaders,authorization:gatewayJwt,data:{student:'owner',password:rotatedOwner}});
   assert.equal(gatewayLogin.status,200,'gateway Authorization must not block login'); assertions++;
-  const gatewaySession=(await gatewayLogin.json()).session;
-  await expect('me',{token:gatewaySession,authorization:gatewayJwt});
-  await expect('logout',{token:gatewaySession,data:{}});
+  const gatewayToken=(await gatewayLogin.json()).adminSession;
+  await expect('me',{view:'admin',token:gatewayToken,authorization:gatewayJwt,headers:ownerHeaders});
+  await expect('logout',{view:'admin',token:gatewayToken,headers:ownerHeaders,data:{}});
   console.log(`PASS: ${assertions} real-worker session assertions; SQLite :memory: + in-memory R2; no persistent data touched.`);
 } finally { db.close(); }

@@ -5,13 +5,16 @@ const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padSt
 const random = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 const digest = async value => hex(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
 const clean = (value, max) => typeof value === 'string' && value.trim().length <= max ? value.trim() : '';
-const cookieOptions = 'Path=/; HttpOnly; Secure; SameSite=Strict';
+// HttpOnly so a script can never read the session; Secure only over https so local
+// development over http still stores the cookie; Lax keeps the cookie on normal
+// navigations (Strict dropped it for visitors arriving from an external link).
+const cookieOptions = secure => 'Path=/; HttpOnly; ' + (secure ? 'Secure; ' : '') + 'SameSite=Lax';
 const sessionTime = 7 * 86400;
 const adminTime = 8 * 3600;
 const stickerAge = 86400000;
 const imageLimit = 3 * 1024 * 1024;
 const emptyHash = '0'.repeat(64) + ':' + '0'.repeat(64);
-const setSession = (key, value, seconds) => key + '=' + value + '; Max-Age=' + seconds + '; ' + cookieOptions;
+const setSession = (key, value, seconds, secure = true) => key + '=' + value + '; Max-Age=' + seconds + '; ' + cookieOptions(secure);
 function json(data, status = 200, headers = {}) {
   const responseHeaders = new Headers(headers);
   responseHeaders.set('Cache-Control', 'no-store');
@@ -88,6 +91,7 @@ const commentFields = `c.id,c.body,c.created,
 async function route(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
+  const secureCookies = url.protocol === 'https:';
   if (request.method === 'GET' && Object.hasOwn(assets, path)) {
     const [body, type] = assets[path];
     return new Response(body, { headers: {
@@ -620,7 +624,7 @@ async function route(request, env) {
         const [created] = await db.batch(commands);
         if (created.meta.changes !== 1) return error('学号或密码错误', 401);
         const headers = new Headers();
-        headers.append('Set-Cookie', setSession('campus_admin', session, adminTime));
+        headers.append('Set-Cookie', setSession('campus_admin', session, adminTime, secureCookies));
         return json({ profile: null, admin: true, adminSession: session, ownerAdmin: !delegated, delegateAdmin: !!delegated, delegateStudent: delegated ? student : null }, 200, headers);
       }
     }
@@ -666,7 +670,7 @@ async function route(request, env) {
     const [inserted] = await db.batch(commands);
     if (inserted.meta.changes !== 1) return error('学号或密码错误', 401);
     const headers = new Headers();
-    headers.append('Set-Cookie', setSession('campus_session', session, sessionTime));
+    headers.append('Set-Cookie', setSession('campus_session', session, sessionTime, secureCookies));
     return json({ profile: { name: row.name, nickname: row.nickname }, admin: false, session }, 200, headers);
   }
 
@@ -674,11 +678,11 @@ async function route(request, env) {
     const headers = new Headers();
     if (view !== 'admin') {
       if (tokenHash) await stmt('DELETE FROM sessions WHERE token=?', tokenHash).run();
-      headers.append('Set-Cookie', setSession('campus_session', '', 0));
+      headers.append('Set-Cookie', setSession('campus_session', '', 0, secureCookies));
     }
     if (view !== 'student') {
       if (adminHash) await stmt('DELETE FROM admin_sessions WHERE token=?', adminHash).run();
-      headers.append('Set-Cookie', setSession('campus_admin', '', 0));
+      headers.append('Set-Cookie', setSession('campus_admin', '', 0, secureCookies));
     }
     return json({ ok: true }, 200, headers);
   }

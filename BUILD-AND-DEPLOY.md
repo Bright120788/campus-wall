@@ -62,6 +62,14 @@
 - 入口：`/admin` 登录后工具栏出现“修改后台密码”。`GET /api/status` 的 `admin.ownerPasswordRotated` / `delegatePasswordRotated` 可确认线上是否已轮换。
 - 验证：`node scripts/session-test.mjs` 现为 194 项真实 Worker 断言，新增短密码拒绝、错误当前密码 401、非管理员 403、轮换后旧密码失效、新密码可登录、同角色其他会话被注销、`/api/status` 标记已轮换；`node scripts/ui-smoke.mjs` 与 `node scripts/build.mjs` 通过。
 
+## 会话传输：HttpOnly Cookie 优先（2026-11-30 深夜）
+
+- 服务端登录成功后下发 `HttpOnly` 会话 Cookie：`Path=/; HttpOnly; SameSite=Lax`，只有 https 请求才追加 `Secure`（本地 http 开发仍能写入）。HttpOnly 让脚本读不到会话，`Lax` 保证从外部分享链接进来时 Cookie 仍然可用。
+- 客户端优先只靠 Cookie 认证：Cookie 生效时，浏览器存储里**不保存任何令牌**，请求头里也不带令牌。
+- 兼容托管网关丢弃 `Set-Cookie` 的情况：登录后先用 Cookie 请求一次 `/api/me` 校验；若拿不到身份，才回退到内存/`sessionStorage` 中的令牌并改用 `X-Campus-Token`。刷新页面时如果 `/api/me` 以访客身份返回、但存储里还有令牌，会自动用令牌再探一次，避免把"Cookie 丢了"显示成"已退出登录"。
+- 图片等受保护资源同样先试 Cookie，401 再用令牌重试，且始终通过 `fetch` + `blob:` 展示，网址里不出现凭证。
+- 验证：`node scripts/session-test.mjs` 220 项断言（含 `HttpOnly; Secure; SameSite=Lax` 与 http 源不加 `Secure`）；`node scripts/session-browser-test.mjs` 两阶段真实 Edge 测试——阶段一模拟网关丢弃 Cookie（走令牌回退），阶段二保留 Cookie（存储无令牌、HttpOnly 对脚本不可见、刷新后仍登录、图片靠 Cookie 加载、退出后会话被撤销）。
+
 ## 多账号可见性与数据源诊断（2026-11-30）
 
 - 真实 Worker 回归覆盖三个账号读取相同公共投稿列表、实名/匿名/昵称投稿及 24 条分页边界；未发现按作者隔离投稿的逻辑。
