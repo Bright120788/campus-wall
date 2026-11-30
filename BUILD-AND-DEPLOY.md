@@ -54,6 +54,14 @@
 - 线上后台密码由部署环境的 `CAMPUS_OWNER` / `CAMPUS_DELEGATE` 决定，与本地 `data/credentials.json` 无关。要设置线上密码，运行 `node scripts/credentials.mjs hash --password <新密码>`，把输出的两行写入部署平台环境变量后重新发布；`ADMIN_EMAIL` 必须是站点所有者平台账号的已验证邮箱。站点所有者后台登录仍需要平台身份，只有密码无法进入。
 - 判断“是不是换了数据库”的步骤：分别打开两个网址的 `/api/status`，比较 `instance`。相同即同一库；不同则是两套独立数据，需要备份后用 `campus-data.mjs merge` 合并或改回指向原库。
 
+## 后台自助修改密码（2026-11-30 夜）
+
+- 新增迁移 `drizzle/0015_staff_credentials.sql`（表 `staff_credentials`，字段 `role` / `hash` / `updated`），用于保存从站内轮换后的后台密码。
+- 新增接口 `POST /api/admin/credentials`，请求体 `{"currentPassword":"…","newPassword":"…"}`：只在已登录后台时可用，先用当前密码校验，再把新密码哈希写入 `staff_credentials`，并注销该角色其他后台会话（当前会话保留）。代理管理员轮换时同步更新名册中的密码，避免旧密码还能从学生入口登录。
+- 登录解析顺序为**数据库中的轮换密码优先，配置的 `CAMPUS_OWNER` / `CAMPUS_DELEGATE` 哈希仅作初始值**。因此线上无需改部署环境变量即可作废旧密码：用当前密码登录一次 `/admin`，点“修改后台密码”，保存后旧密码立即失效。
+- 入口：`/admin` 登录后工具栏出现“修改后台密码”。`GET /api/status` 的 `admin.ownerPasswordRotated` / `delegatePasswordRotated` 可确认线上是否已轮换。
+- 验证：`node scripts/session-test.mjs` 现为 194 项真实 Worker 断言，新增短密码拒绝、错误当前密码 401、非管理员 403、轮换后旧密码失效、新密码可登录、同角色其他会话被注销、`/api/status` 标记已轮换；`node scripts/ui-smoke.mjs` 与 `node scripts/build.mjs` 通过。
+
 ## 多账号可见性与数据源诊断（2026-11-30）
 
 - 真实 Worker 回归覆盖三个账号读取相同公共投稿列表、实名/匿名/昵称投稿及 24 条分页边界；未发现按作者隔离投稿的逻辑。
