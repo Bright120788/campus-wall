@@ -61,9 +61,9 @@ function printStatus(dirArg) {
     const credentialsFile = path.join(target.dir, 'credentials.json');
     if (fs.existsSync(credentialsFile)) {
       const credentials = JSON.parse(fs.readFileSync(credentialsFile, 'utf8'));
-      console.log('管理员密码  ' + (credentials.adminPassword === 'campus1234' ? 'campus1234' : '自定义（见 ' + credentialsFile + '）'));
+      console.log('管理员密码  自定义（见 ' + credentialsFile + '）');
     } else {
-      console.log('管理员密码  未设置（默认 campus1234）');
+      console.log('管理员密码  未设置（下次启动会随机生成）');
     }
   } finally {
     db.close();

@@ -13,7 +13,9 @@
 - `node scripts/session-browser-test.mjs`、`node scripts/ui-smoke.mjs`：真实浏览器回归（需要本机安装 Edge）。
 - `node scripts/build.mjs`：生成 `dist/server/index.js`。
 
-本地演示账号的默认密码是 `campus1234`（见 `data/credentials.json`），**只用于本机开发**。任何对外部署都必须通过 `CAMPUS_OWNER` / `CAMPUS_DELEGATE` 环境变量设置自己的密码，可用 `node scripts/credentials.mjs hash --password <新密码>` 生成。
+本地服务首次启动时会**随机生成**三组密码（站点所有者、代理管理员、测试学生），写入 `data/credentials.json` 并打印在控制台；之后可用 `node scripts/credentials.mjs show` 查看。修改该文件后无需重启，下一次请求即生效。
+
+仓库里不包含任何默认密码。对外部署请通过 `CAMPUS_OWNER` / `CAMPUS_DELEGATE` 环境变量设置自己的密码，可用 `node scripts/credentials.mjs hash --password <新密码>` 生成。
 
 ## 开源与隐私须知
 
