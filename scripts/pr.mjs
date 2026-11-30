@@ -6,6 +6,7 @@
 // `git push`; nothing is written to disk and no token is printed.
 
 import { spawnSync } from 'node:child_process';
+import { dirname, join } from 'node:path';
 
 const argv = process.argv.slice(2);
 const title = argv[0];
@@ -46,15 +47,20 @@ if (!match) fail('origin 不是 GitHub 仓库：' + remoteUrl);
 const [, owner, repo] = match;
 
 function credential() {
-  const manager = git(['config', '--get', 'credential.helper'], { allowFailure: true });
-  const helper = manager === 'manager' ? 'git-credential-manager' : manager;
-  const result = spawnSync(helper || 'git-credential-manager', ['get'], {
-    input: `protocol=https\nhost=github.com\n\n`,
-    encoding: 'utf8',
-  });
-  const password = (result.stdout || '').split('\n').find(line => line.startsWith('password='));
-  if (!password) fail('未找到 GitHub 凭据，请先执行一次 git push 完成登录。');
-  return password.slice('password='.length).trim();
+  const request = `protocol=https\nhost=github.com\nusername=${owner}\n\n`;
+  const helpers = [];
+  const configured = git(['config', '--get', 'credential.helper'], { allowFailure: true });
+  if (configured === 'manager') {
+    const execPath = git(['--exec-path'], { allowFailure: true });
+    if (execPath) helpers.push([join(dirname(dirname(execPath)), 'bin', 'git-credential-manager.exe'), ['get']]);
+  }
+  helpers.push(['git', ['credential', 'fill']]);
+  for (const [command, args] of helpers) {
+    const result = spawnSync(command, args, { input: request, encoding: 'utf8' });
+    const line = (result.stdout || '').split('\n').find(entry => entry.startsWith('password='));
+    if (line && line.length > 9) return line.slice('password='.length).trim();
+  }
+  fail('未找到 GitHub 凭据，请先执行一次 git push 完成登录。');
 }
 
 const token = credential();
