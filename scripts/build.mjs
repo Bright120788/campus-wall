@@ -20,4 +20,15 @@ for (const name of await readdir(path.join(root, 'drizzle'))) {
 const checked = spawnSync(process.execPath, ['--check', entry], { stdio:'inherit' });
 if (checked.error) throw checked.error;
 if (checked.status !== 0) process.exit(checked.status || 1);
+
+// 前后端分离产物：同一份前端资源也单独落盘，便于放到任意静态托管/CDN；
+// Worker 仍内嵌一份，保证单文件部署时无需额外绑定。
+const { page, style, client, schoolMark } = await import(new URL('../ui.mjs', import.meta.url));
+const publicDir = path.join(dist, 'public');
+await mkdir(publicDir, { recursive: true });
+await writeFile(path.join(publicDir, 'index.html'), page, 'utf8');
+await writeFile(path.join(publicDir, 'style.css'), style, 'utf8');
+await writeFile(path.join(publicDir, 'app.js'), client, 'utf8');
+await writeFile(path.join(publicDir, 'school-mark.png'), schoolMark);
 console.log('Built dist/server/index.js with hosting config and database migrations.');
+console.log('Built dist/public/{index.html,style.css,app.js,school-mark.png} for static hosting.');

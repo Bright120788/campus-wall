@@ -120,6 +120,16 @@
 - 读取接口 `GET /api/admin/audit?limit=50&before=<id>`（仅后台），按时间倒序分页；后台界面「操作日志」按钮直接展示。
 - 验证：`node scripts/session-test.mjs` 现为 260 项断言，新增"评论第 3 次 429""学生读审计 403""审计含 login/register/credentials.rotate/roster.import/reset.issue""审计行不含密码"。
 
+## 前端资源、缓存与前后端拆分（2026-12-01）
+
+前端本来就不在 Worker 里拼字符串：`ui.mjs` 分别导出 `page`（HTML 骨架）、`style`（CSS）、`client`（浏览器脚本）和 `schoolMark`，Worker 只做三件事——按路径返回这三份资源、校验接口、读写数据库。这次把这条边界补完整：
+
+- **缓存策略按内容类型分开**：HTML 由实时数据渲染，`Cache-Control: no-store`；`/style.css`、`/app.js`、`/school-mark.png` 是每次部署才变的静态资源，`Cache-Control: no-cache` + `ETag: "<内容哈希前 16 位>"`，浏览器带 `If-None-Match` 回来时直接 `304`（空 body），既不重复下载也不会拿旧版本。ETag 在 isolate 内算一次后缓存，不逐请求哈希。
+- **构建产物分两份**：`node scripts/build.mjs` 除 `dist/server/index.js` 外，还落 `dist/public/{index.html,style.css,app.js,school-mark.png}`，可直接放到任意静态托管或 CDN；Worker 里仍内嵌同一份资源，单文件部署不需要额外绑定。两份内容来自同一个 `ui.mjs`，不会漂移。
+- **接口与页面同源**：所有 `/api/*` 由 Worker 处理，页面只通过 `fetch` 调接口，前端没有直连数据库的能力；CSP 仍是 `default-src 'self'; img-src 'self' blob:`，页面只有 `/app.js` 一个脚本、`/style.css` 一份样式，没有内联脚本。
+- 若把前端放 CDN：页面里的 `/app.js`、`/style.css` 要改成 CDN 地址，并把 `img-src`/`script-src` 加到 CSP；接口域名不同的话还要按跨域规则配置 `Origin` 白名单。
+- 验证：`node scripts/session-test.mjs` 现为 267 项断言，新增"`/style.css` 返回 `no-cache` 与 16 位十六进制 ETag""带 `If-None-Match` 返回 304 且 body 为空""`/` 返回 `no-store` 且引用 `/app.js`"。
+
 ## 多账号可见性与数据源诊断（2026-11-30）
 
 - 真实 Worker 回归覆盖三个账号读取相同公共投稿列表、实名/匿名/昵称投稿及 24 条分页边界；未发现按作者隔离投稿的逻辑。

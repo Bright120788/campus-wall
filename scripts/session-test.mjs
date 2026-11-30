@@ -250,5 +250,12 @@ try {
   assert.equal((await call('admin/audit',{token:limiter})).status,403,'only admins may read the audit log'); assertions++;
   assert.ok(trail.entries.every(entry=>entry.role&&entry.action&&entry.at>0),'audit rows must carry role/action/time'); assertions++;
   assert.ok(trail.entries.every(entry=>!/password|Enc9xPassw0rd|Report9xPass/.test(String(entry.detail||''))),'audit details must not hold passwords'); assertions++;
+  // ── 静态资源：页面不缓存，样式/脚本用 ETag 条件请求 ──
+  const css=await worker.fetch(new Request(origin+'/style.css'),env);
+  assert.equal(css.status,200); assert.equal(css.headers.get('cache-control'),'no-cache'); const etag=css.headers.get('etag'); assert.match(etag,/^"[a-f0-9]{16}"$/); assertions+=3;
+  const revalidated=await worker.fetch(new Request(origin+'/style.css',{headers:{'If-None-Match':etag}}),env);
+  assert.equal(revalidated.status,304); assert.equal(await revalidated.text(),''); assertions+=2;
+  const pageResponse=await worker.fetch(new Request(origin+'/'),env);
+  assert.equal(pageResponse.headers.get('cache-control'),'no-store'); assert.match(await pageResponse.text(),/<script defer src="\/app\.js">/); assertions+=2;
   console.log(`PASS: ${assertions} real-worker session assertions; SQLite :memory: + in-memory R2; no persistent data touched.`);
 } finally { db.close(); }
