@@ -126,6 +126,18 @@ try {
     await expect('media/posts/'+imagePost,{view:'admin',...credentials});
   }
   await expect('admin/team',{view:'admin',token:delegate.token},403);
+  // Full backup dump: admins only, content tables present, credentials excluded.
+  await expect('admin/export',{token:fresh.token},403);
+  await expect('admin/export',{view:'admin',cookie:delegate.cookie});
+  const backup=await (await call('admin/export',{view:'admin',cookie:delegate.cookie})).json();
+  assert.equal(backup.version,1); assertions++;
+  assert.ok(backup.tables.roster.length>0 && backup.tables.posts.length>0); assertions++;
+  assert.ok(!('sessions' in backup.tables) && !('admin_sessions' in backup.tables),'backup must never include session credentials'); assertions++;
+  assert.ok(Array.isArray(backup.media) && backup.media.some(item=>item.kind==='posts' && item.id===imagePost)); assertions++;
+  await expect('admin/export/media?key=nope.png',{view:'admin',cookie:delegate.cookie},404);
+  const imageKey=backup.media.find(item=>item.kind==='posts' && item.id===imagePost).key;
+  const exported=await call('admin/export/media?key='+encodeURIComponent(imageKey),{view:'admin',cookie:delegate.cookie});
+  assert.equal(exported.status,200); assert.ok((await exported.arrayBuffer()).byteLength>0); assertions+=2;
   await expect('admin/posts',{token:fresh.token},403);
   await expect('posts',{view:'admin',cookie:fresh.cookie},401);
   await expect('posts',{token:delegate.token},401);
