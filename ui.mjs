@@ -114,6 +114,10 @@ const postTime = new Intl.DateTimeFormat('zh-CN', {
 let feedRequest = 0;
 let profile, admin, owner, ownerAdmin, delegateStudent, posts = [], next, loadError = '';
 let memorySession = '', memoryAdmin = '';
+// The ideal transport is the HttpOnly session cookie the server sets: scripts cannot
+// read it. Some hosting gateways drop Set-Cookie, so a header-carried token stays as a
+// fallback and is only persisted to storage once the cookie is proven unusable.
+let cookieMode = true;
 const tokenKey = adminPage ? 'campus_admin' : 'campus_session';
 function readToken() {
   try { return (adminPage ? memoryAdmin : memorySession) || sessionStorage.getItem(tokenKey); }
@@ -129,9 +133,9 @@ function clearTokens() {
   if (adminPage) memoryAdmin = ''; else memorySession = '';
   try { sessionStorage.removeItem(tokenKey); } catch {}
 }
-function authHeaders() {
+function authHeaders(withToken = !cookieMode) {
   const headers = {'X-Campus-View':adminPage ? 'admin' : 'student'};
-  const token = readToken();
+  const token = withToken ? readToken() : '';
   if (token) headers['X-Campus-Token'] = token;
   return headers;
 }
@@ -144,13 +148,23 @@ function setNotice(text) {
   node.hidden = !connNotice;
 }
 async function api(path, data) {
-  const headers = authHeaders();
-  if (path === 'login' || path === 'register') delete headers['X-Campus-Token'];
+  const send = withToken => {
+    const headers = authHeaders(withToken);
+    if (path === 'login' || path === 'register') delete headers['X-Campus-Token'];
+    return data === undefined
+      ? fetch('/api/' + path, {headers, credentials:'same-origin'})
+      : fetch('/api/' + path, {method:'POST', credentials:'same-origin', headers:{...headers, 'Content-Type':'application/json'}, body:JSON.stringify(data)});
+  };
   let response;
   try {
-    response = await fetch('/api/' + path, data === undefined ? {headers, credentials:'same-origin'} : {
-      method:'POST', credentials:'same-origin', headers:{...headers, 'Content-Type':'application/json'}, body:JSON.stringify(data),
-    });
+    response = await send();
+    // Cookie refused (gateway stripped Set-Cookie, or the cookie expired): retry once
+    // with the in-memory token before treating the session as gone.
+    if (response.status === 401 && cookieMode && readToken() && path !== 'login' && path !== 'register') {
+      cookieMode = false;
+      saveToken(adminPage ? 'admin' : 'student', readToken());
+      response = await send(true);
+    }
   } catch {
     const err = new Error('无法连接服务器，请稍后重试。');
     err.network = true;
@@ -404,20 +418,31 @@ function auth(register = false, after) {
     '<div class="dialog-actions"><button class="primary">' + label + '</button><button class="quiet" type="button" id="switch">' + (register ? '返回登录' : '首次使用？注册') + '</button><button class="quiet" type="button" id="report-help">学号或姓名有误？</button><button class="quiet" type="button" id="forgot-password">忘记密码？</button></div>',
     async formData => {
       const result = await api(register ? 'register' : 'login', Object.fromEntries(formData));
-      if (result.session) saveToken('student', result.session);
-      if (result.adminSession) saveToken('admin', result.adminSession);
+      const view = result.admin ? 'admin' : 'student';
+      const token = result.admin ? result.adminSession : result.session;
+      if (result.session) memorySession = result.session;
+      if (result.adminSession) memoryAdmin = result.adminSession;
       // Do not trust an optimistic login payload: verify the next request.
-      const destination = result.admin ? '/admin' : '/';
-      const verified = await fetch('/api/me', {credentials:'same-origin', headers:{
-        'X-Campus-View':result.admin ? 'admin' : 'student',
-        'X-Campus-Token':result.admin ? result.adminSession : result.session,
-      }});
-      const session = await verified.json();
-      if (!verified.ok || (result.admin ? !session.admin : !session.profile)) {
+      const verify = async withToken => {
+        const headers = {'X-Campus-View':view};
+        if (withToken) headers['X-Campus-Token'] = token;
+        const checked = await fetch('/api/me', {credentials:'same-origin', headers});
+        return checked.ok ? checked.json() : null;
+      };
+      const usable = session => session && (result.admin ? session.admin : session.profile);
+      // Cookie first: if the gateway kept Set-Cookie, no token ever touches JS storage.
+      let session = await verify(false);
+      if (!usable(session)) {
+        cookieMode = false;
+        saveToken(view, token);
+        session = await verify(true);
+      }
+      if (!usable(session)) {
         clearTokens();
         throw new Error('登录凭证未能生效，请重新登录。');
       }
       ({profile, admin, ownerAdmin, delegateStudent} = session);
+      const destination = result.admin ? '/admin' : '/';
       if (adminPage !== !!admin) return location.assign(destination);
       closePanel();
       await refresh();
@@ -447,7 +472,12 @@ function mediaLink(kind, id, label) {
   link.target = '_blank';
   link.rel = 'noopener noreferrer';
   const img = document.createElement('img');
-  fetch('/api/media/' + kind + '/' + id, {credentials:'same-origin', headers:authHeaders()})
+  const load = withToken => fetch('/api/media/' + kind + '/' + id, {credentials:'same-origin', headers:authHeaders(withToken)});
+  // Media is a protected subresource: try cookie first, then the token, and the other way
+  // round when storage already holds one (a gateway that strips Set-Cookie).
+  const hasToken = !!readToken();
+  load(hasToken)
+    .then(response => response.status === 401 ? load(!hasToken) : response)
     .then(async response => {
       if (!response.ok) throw new Error('图片加载失败，请重新登录后重试');
       const objectUrl = URL.createObjectURL(await response.blob());
@@ -1493,10 +1523,30 @@ $('more').onclick = async () => {
   try { await refresh(true); } finally { $('more').disabled = false; }
 };
 render();
+// If the cookie did not survive (hosting gateway dropped Set-Cookie, or the browser
+// blocks it), /api/me answers as a guest while a token is still in storage. Probe with
+// the token once and switch transport instead of showing a logged-out page.
+async function probeStoredToken() {
+  const token = readToken();
+  if (!token) return null;
+  const checked = await fetch('/api/me', {credentials:'same-origin', headers:{
+    'X-Campus-View': adminPage ? 'admin' : 'student',
+    'X-Campus-Token': token,
+  }});
+  return checked.ok ? checked.json() : null;
+}
 async function boot() {
   setNotice('');
   try {
-    const result = await api('me');
+    let result = await api('me');
+    if (!result.profile && !result.admin && cookieMode) {
+      const stored = await probeStoredToken();
+      if (stored && (stored.profile || stored.admin)) {
+        cookieMode = false;
+        saveToken(adminPage ? 'admin' : 'student', readToken());
+        result = stored;
+      }
+    }
     ({profile,admin,owner,ownerAdmin,delegateStudent} = result);
     if (admin && !adminPage) return location.assign('/admin');
     if (adminPage) {

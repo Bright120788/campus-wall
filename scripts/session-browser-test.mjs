@@ -13,21 +13,29 @@ const requests=[];
 const failures=[];
 let origin;
 const stale='0'.repeat(64);
+// Phase 1 (default) mimics a gateway that strips Set-Cookie; phase 2 keeps it.
+let keepCookies=false, injectStale=true;
 const server=http.createServer(async (req,res) => {
   try {
     if(req.url==='/favicon.ico') { res.writeHead(204); res.end(); return; }
-    // Gateway deliberately drops every Set-Cookie, replaces Authorization,
-    // and injects an obsolete app cookie; only X-Campus-Token survives.
+    // Gateway replaces Authorization, injects an obsolete app cookie in phase 1,
+    // and only survives X-Campus-Token there.
     const headers=new Headers();
     for (const [key,value] of Object.entries(req.headers)) if (value!==undefined && key!=='host') headers.set(key,Array.isArray(value)?value.join(', '):value);
-    headers.set('Authorization','Bearer '+'f'.repeat(64));
-    headers.set('Cookie','campus_session='+stale);
+    // Phase 1 simulates a gateway that rewrites Authorization with a bogus 64-hex token;
+    // phase 2 uses the platform identity JWT a real gateway injects.
+    headers.set('Authorization', keepCookies ? 'Bearer eyJhbGciOiJIUzI1NiJ9.platform.payload' : 'Bearer '+'f'.repeat(64));
+    if (injectStale) headers.set('Cookie','campus_session='+stale);
     const chunks=[]; for await (const chunk of req) chunks.push(chunk);
     const body=Buffer.concat(chunks);
     const response=await worker.fetch(new Request(origin+req.url,{method:req.method,headers,body:['GET','HEAD'].includes(req.method)?undefined:body}),fixture.env);
     requests.push({url:req.url,method:req.method,status:response.status,token:headers.get('X-Campus-Token')});
     const output={};
-    for (const [key,value] of response.headers) if (key.toLowerCase()!=='set-cookie') output[key]=value;
+    for (const [key,value] of response.headers) if (keepCookies || key.toLowerCase()!=='set-cookie') output[key]=value;
+    if (keepCookies) {
+      const cookies=response.headers.getSetCookie();
+      if (cookies.length) output['set-cookie']=cookies;
+    }
     res.writeHead(response.status,output); res.end(Buffer.from(await response.arrayBuffer()));
   } catch(error) { failures.push(String(error)); res.writeHead(500);res.end('Fixture failure'); }
 });
@@ -95,7 +103,29 @@ try {
   assert.ok(requests.every(request=>!/[?&]token=/.test(request.url) && !/[a-f0-9]{64}/.test(request.url)),'no full session credentials in any request URL');
   assert.deepEqual(failures,[]);
   assert.deepEqual(browserErrors,[],'no browser runtime/CSP/image errors');
-  console.log('PASS: real Edge → HTTP gateway → worker → memory SQLite/R2: dropped Set-Cookie, overwritten Authorization, stale cookie, custom-header login verification, profile, PNG upload/blob image, reload, logout revocation, no token URLs.');
+  console.log('PASS phase 1: real Edge → HTTP gateway (no Set-Cookie) → worker: stale cookie, overwritten Authorization, header-transported session, profile, PNG upload/blob image, reload, logout revocation, no token URLs.');
+
+  // Phase 2: same worker, but the gateway keeps Set-Cookie. The session must then live
+  // only in the HttpOnly cookie: nothing readable from JS, and still valid after reload.
+  keepCookies=true; injectStale=false;
+  const mediaFrom=requests.length;
+  await send('Page.navigate',{url:origin});
+  await until('document.querySelector("#hero-entry")?.onclick && document.querySelector("#entry").textContent === "登录 / 注册"');
+  await evaluate('document.querySelector("#hero-entry").click()');
+  await until('document.querySelector("input[name=student]") && document.querySelector("#dialog").open');
+  await evaluate('document.querySelector("input[name=student]").value="s2";document.querySelector("input[name=password]").value='+JSON.stringify(fixture.password)+';document.querySelector("#dialog-content form").requestSubmit(document.querySelector("#dialog-content .primary"))');
+  await until('document.querySelector("#entry").textContent === "我的资料" && !document.querySelector("#dialog").open');
+  assert.equal(await evaluate('sessionStorage.getItem("campus_session")'),null,'cookie mode must not persist a token');
+  assert.equal(await evaluate('document.cookie.includes("campus_session")'),false,'HttpOnly cookie is invisible to scripts');
+  await send('Page.reload');
+  await until('document.querySelector("#entry")?.textContent === "我的资料" && [...document.querySelectorAll("#posts img")].some(img=>img.src.startsWith("blob:") && img.complete && img.naturalWidth === 1)');
+  assert.equal(await evaluate('sessionStorage.getItem("campus_session")'),null,'reload authenticated by the cookie alone');
+  assert.ok(requests.slice(mediaFrom).some(request=>/^\/api\/media\/posts\/\d+$/.test(request.url) && request.status===200 && request.token===null),'media loaded with the cookie, no header token');
+  await evaluate('document.querySelector("#entry").click();document.querySelector("#logout").click()');
+  await until('document.querySelector("#entry").textContent === "登录 / 注册"');
+  assert.equal(fixture.db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n,0,'logout revoked the cookie session');
+  assert.deepEqual(browserErrors,[],'no browser runtime/CSP/image errors in cookie mode');
+  console.log('PASS phase 2: cookie-only session over HttpOnly, no token in storage, media via cookie, reload and logout.');
 } finally {
   if(socket) socket.close();
   browser.kill();
