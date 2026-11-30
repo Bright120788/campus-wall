@@ -107,15 +107,21 @@ if (!merge) {
   process.exit(0);
 }
 
-const [checksOwner, checksRepo] = [owner, repo];
-const combined = await api(`/repos/${checksOwner}/${checksRepo}/commits/${head}/status`);
-const pending = combined.state === 'pending';
-if (pending) {
+// A commit with no CI configured reports state "pending" with zero statuses,
+// which would otherwise stall the merge for the whole polling window.
+async function checksState() {
+  const combined = await api(`/repos/${owner}/${repo}/commits/${head}/status`);
+  const runs = await api(`/repos/${owner}/${repo}/commits/${head}/check-runs`);
+  const total = (combined.total_count || 0) + (runs.total_count || 0);
+  if (!total) return 'none';
+  return combined.state === 'pending' || runs.check_runs?.some(run => run.status !== 'completed') ? 'pending' : combined.state;
+}
+
+if (await checksState() === 'pending') {
   console.log('→ 有检查正在运行，等待结果…');
   for (let i = 0; i < 60; i++) {
     await new Promise(resolve => setTimeout(resolve, 5000));
-    const again = await api(`/repos/${checksOwner}/${checksRepo}/commits/${head}/status`);
-    if (again.state !== 'pending') break;
+    if (await checksState() !== 'pending') break;
   }
 }
 
