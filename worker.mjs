@@ -137,6 +137,17 @@ async function route(request, env) {
   const delegateAdmin = admin && adminSession.delegate !== null;
   const profile = account ? { name: account.name, nickname: account.nickname } : null;
 
+  // A password changed from the site itself wins over the configured hash, so the
+  // publicly known starter password can be retired without redeploying.
+  async function staffCredential(role) {
+    try {
+      return (await stmt('SELECT hash FROM staff_credentials WHERE role=?', role).first())?.hash ?? null;
+    } catch {
+      // Databases that have not applied migration 0015 keep using the configured hash.
+      return null;
+    }
+  }
+
   if (!write && path === '/api/status') {
     // Public, aggregate-only: lets two URLs prove whether they share one database.
     let instance = null;
@@ -160,6 +171,8 @@ async function route(request, env) {
     return json({ ok: true, instance, now, data: counts, admin: {
       ownerConfigured: !!env.CAMPUS_OWNER,
       delegateConfigured: !!env.CAMPUS_DELEGATE,
+      ownerPasswordRotated: !!(await staffCredential('owner')),
+      delegatePasswordRotated: !!(await staffCredential('delegate')),
     } });
   }
   if (!write && path === '/api/me') return json({ profile, admin, owner, ownerAdmin, delegateAdmin, delegateStudent: delegateAdmin ? adminSession.delegate : null });
@@ -428,6 +441,35 @@ async function route(request, env) {
     return inserted.meta.changes === 1 ? json({ ok:true }, 201) : error('管理员账号已移除', 404);
   }
 
+  if (path === '/api/admin/credentials') {
+    // Rotate the signed-in administrator's own password from the site itself.
+    if (!admin) return error('需要管理员权限', 403);
+    const role = ownerAdmin ? 'owner' : 'delegate';
+    const current = typeof data.currentPassword === 'string' ? data.currentPassword : '';
+    const next = typeof data.newPassword === 'string' ? data.newPassword : '';
+    if (next.length < 8 || next.length > 128) return error('新密码需要 8 至 128 个字符');
+    if (next === current) return error('新密码不能与当前密码相同');
+    const credential = await staffCredential(role)
+      || (role === 'owner' ? JSON.parse(env.CAMPUS_OWNER || '{}').adminHash : delegate?.hash);
+    if (!credential) return error('当前密码不正确', 401);
+    const [salt, expected] = credential.split(':');
+    if (!equal(expected, await passwordHash(current, salt))) return error('当前密码不正确', 401);
+    const freshSalt = random();
+    const stored = freshSalt + ':' + await passwordHash(next, freshSalt);
+    const commands = [
+      stmt('INSERT INTO staff_credentials(role,hash,updated) VALUES(?,?,?) ON CONFLICT(role) DO UPDATE SET hash=excluded.hash,updated=excluded.updated', role, stored, now),
+      // Keep the roster copy in step, otherwise the old password would still open the student form.
+      role === 'delegate'
+        ? stmt('UPDATE roster SET password=? WHERE student=? AND password IS NOT NULL', stored, delegate.student)
+        : null,
+      role === 'owner'
+        ? stmt('DELETE FROM admin_sessions WHERE delegate IS NULL AND token<>?', adminHash)
+        : stmt('DELETE FROM admin_sessions WHERE delegate=? AND token<>?', delegate.student, adminHash),
+    ].filter(Boolean);
+    await db.batch(commands);
+    return json({ ok: true, role });
+  }
+
   if (path === '/api/password-resets') {
     const student = clean(data.student, 40);
     const name = clean(data.name, 40);
@@ -555,7 +597,12 @@ async function route(request, env) {
     const special = configured && student === configured.student;
     if (special && register) return error('此账号已启用，请直接登录', 401);
     const delegated = !register && !special && delegate && student === delegate.student;
-    const adminCredential = special && owner ? configured.adminHash : delegated ? delegate.hash : null;
+    const adminRole = special && owner ? 'owner' : delegated ? 'delegate' : null;
+    // A password rotated from /admin is stored in the database and outranks the
+    // configured hash; the configured hash only seeds the first login.
+    const adminCredential = adminRole
+      ? (await staffCredential(adminRole)) || (adminRole === 'owner' ? configured.adminHash : delegate.hash)
+      : null;
     if (adminCredential) {
       const [salt, expected] = adminCredential.split(':');
       if (equal(expected, await passwordHash(password, salt))) {

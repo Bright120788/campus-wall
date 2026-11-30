@@ -16,7 +16,7 @@ export const page = `<!doctype html>
 <section class="popular-wall side-card" id="popular-wall" hidden aria-labelledby="popular-title"><span class="section-kicker">TRENDING NOW</span><h2 id="popular-title">大家都在看 <span aria-hidden="true">↗</span></h2><ol id="popular-posts" class="popular-list" aria-live="polite"></ol><p class="message" id="popular-message" role="status"></p></section>
 <section class="side-card guide-card" id="community-guide"><span class="section-kicker">A LITTLE REMINDER</span><h2>让好好说话，成为日常</h2><ul><li><span>01</span><div><strong>真诚分享，友善交流</strong><p>尊重不同的声音，也珍惜每一份表达。</p></div></li><li><span>02</span><div><strong>保护自己，也保护他人</strong><p>不公开个人隐私，不传播未经证实的信息。</p></div></li><li><span>03</span><div><strong>有问题，我们在这里</strong><p>遇到困难或不合适的内容，及时联系管理员。</p></div></li></ul><div class="support-actions" id="support-actions"><button class="quiet" id="feedback">意见反馈 ↗</button><button class="quiet" id="contact-admin">联系管理员 ↗</button><button class="quiet" id="roster-report">上报名册问题 ↗</button><button class="quiet" id="my-support" hidden>我的反馈与私信 ↗</button></div></section>
 <div class="sidebar-caption">BE KIND. BE REAL. BE YOU.<span>我们的校园，我们的故事。</span></div></aside></div>
-<section class="wall" id="admin-panel" hidden aria-labelledby="admin-title"><div class="wall-head"><div><h1 id="admin-title">名册管理</h1><p id="admin-sub">请使用管理员密码登录。</p></div></div><div class="admin-actions"><button class="primary" id="admin" hidden>导入名册</button><a class="quiet" id="owner-signin" href="/signin-with-chatgpt?return_to=%2Fadmin" target="_top">使用站点所有者账号登录</a><button class="quiet" id="admin-login">学号和密码登录</button><button class="quiet" id="admin-team" hidden>管理员管理</button><button class="quiet" id="owner-chat" hidden>私信站点所有者</button><button class="quiet" id="admin-posts" hidden>全部投稿</button><button class="quiet" id="admin-users" hidden>用户列表</button><button class="quiet" id="admin-stickers" hidden>贴图区管理</button><button class="quiet" id="admin-support" hidden>反馈与私信</button><button class="quiet" id="admin-reports" hidden>审核名册上报</button><button class="quiet" id="admin-logout" hidden>退出后台</button></div><section class="admin-content" id="admin-content" aria-labelledby="dialog-title" hidden></section></section>
+<section class="wall" id="admin-panel" hidden aria-labelledby="admin-title"><div class="wall-head"><div><h1 id="admin-title">名册管理</h1><p id="admin-sub">请使用管理员密码登录。</p></div></div><div class="admin-actions"><button class="primary" id="admin" hidden>导入名册</button><a class="quiet" id="owner-signin" href="/signin-with-chatgpt?return_to=%2Fadmin" target="_top">使用站点所有者账号登录</a><button class="quiet" id="admin-login">学号和密码登录</button><button class="quiet" id="admin-team" hidden>管理员管理</button><button class="quiet" id="admin-password" hidden>修改后台密码</button><button class="quiet" id="owner-chat" hidden>私信站点所有者</button><button class="quiet" id="admin-posts" hidden>全部投稿</button><button class="quiet" id="admin-users" hidden>用户列表</button><button class="quiet" id="admin-stickers" hidden>贴图区管理</button><button class="quiet" id="admin-support" hidden>反馈与私信</button><button class="quiet" id="admin-reports" hidden>审核名册上报</button><button class="quiet" id="admin-logout" hidden>退出后台</button></div><section class="admin-content" id="admin-content" aria-labelledby="dialog-title" hidden></section></section>
 </main>
 <footer class="shell site-footer"><a href="/">十一校园墙 <span>让每一种校园生活，都有回响。</span></a><div>北京十一学校 · 学生交流社区 <a href="/admin">管理入口 ↗</a></div></footer>
 
@@ -189,6 +189,7 @@ function render() {
   $('owner-signin').hidden = !!owner || !!admin;
   $('admin-login').hidden = !!admin;
   $('admin-team').hidden = !ownerAdmin;
+  $('admin-password').hidden = !admin;
   $('owner-chat').hidden = !delegateStudent;
   $('admin-logout').hidden = !admin;
   $('admin-support').hidden = !admin;
@@ -1127,6 +1128,25 @@ function supportForm() {
     });
 }
 
+function showStaffPassword() {
+  const label = ownerAdmin ? '站点所有者' : '代理管理员';
+  open('修改后台密码',
+    '<p>修改后立即生效，' + label + '的其他后台登录会被注销；当前这次登录保持有效。</p>' +
+    '<label>当前密码<input type="password" name="currentPassword" autocomplete="current-password" minlength="8" maxlength="128" required></label>' +
+    '<label>新密码<input type="password" name="newPassword" autocomplete="new-password" minlength="8" maxlength="128" required></label>' +
+    '<label>再次输入新密码<input type="password" name="confirm" autocomplete="new-password" minlength="8" maxlength="128" required></label>' +
+    '<p>新密码至少 8 个字符。遗忘后将无法在站内找回，请先妥善保存。</p>' +
+    '<button class="primary">保存新密码</button>',
+    async data => {
+      const next = data.get('newPassword');
+      if (next !== data.get('confirm')) throw new Error('两次输入的新密码不一致');
+      await api('admin/credentials', {currentPassword:data.get('currentPassword'), newPassword:next});
+      closePanel();
+      $('admin-sub').textContent = '后台密码已更新，请用新密码登录。';
+      setNotice('后台密码已更新。');
+    });
+}
+
 function showAdminTeam() {
   $('dialog-title').textContent = '管理员管理';
   $('dialog-content').innerHTML = '<div class="messages" aria-live="polite">正在加载…</div>';
@@ -1179,6 +1199,7 @@ function showTeamChat(student) {
 }
 
 $('admin-team').onclick = showAdminTeam;
+$('admin-password').onclick = showStaffPassword;
 $('owner-chat').onclick = () => showTeamChat(delegateStudent);
 
 function showAdminUsers() {

@@ -157,6 +157,21 @@ try {
   await expect('admin/posts',{view:'admin',cookie:owner.cookie,headers:ownerHeaders});
   await expect('logout',{view:'admin',cookie:owner.cookie,headers:ownerHeaders,data:{}});
   await expect('admin/posts',{view:'admin',token:owner.token,headers:ownerHeaders},403);
+  // Rotating a staff password from the site outranks the configured hash.
+  const rotateOwner=await login('owner',{view:'admin',headers:ownerHeaders});
+  const siblingOwner=await login('owner',{view:'admin',headers:ownerHeaders});
+  const rotatedOwner='Owner9xRotated';
+  const short=await call('admin/credentials',{view:'admin',token:rotateOwner.token,headers:ownerHeaders,data:{currentPassword:password,newPassword:'short'}});
+  assert.equal(short.status,400); assertions++;
+  await expect('admin/credentials',{view:'admin',token:rotateOwner.token,headers:ownerHeaders,data:{currentPassword:password,newPassword:rotatedOwner}});
+  assert.equal((await (await expect('status',{})).json()).admin.ownerPasswordRotated,true); assertions++;
+  const badCurrent=await call('admin/credentials',{view:'admin',token:rotateOwner.token,headers:ownerHeaders,data:{currentPassword:'wrong-current',newPassword:'Another9xPass'}});
+  assert.equal(badCurrent.status,401); assertions++;
+  await expect('admin/credentials',{token:fresh.token,data:{currentPassword:rotatedOwner,newPassword:'Student9xPass'}},403);
+  await expect('admin/posts',{view:'admin',token:rotateOwner.token,headers:ownerHeaders});
+  await expect('admin/posts',{view:'admin',token:siblingOwner.token,headers:ownerHeaders},403);
+  assert.equal((await call('login',{view:'admin',headers:ownerHeaders,data:{student:'owner',password}})).status,401,'configured hash retired'); assertions++;
+  assert.equal((await call('login',{view:'admin',headers:ownerHeaders,data:{student:'owner',password:rotatedOwner}})).status,200); assertions++;
   db.prepare('UPDATE sessions SET expires=0 WHERE token=?').run(b.hash);
   await expect('posts',{token:b.token},401);
   console.log(`PASS: ${assertions} real-worker session assertions; SQLite :memory: + in-memory R2; no persistent data touched.`);
