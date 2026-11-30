@@ -78,6 +78,23 @@
 - 迁移/重构前的标准动作：先 `export-backup` 备份，再改动；导出文件包含真实姓名与密码哈希，属于敏感数据，不要提交到仓库或外发。
 - 验证：`node scripts/session-test.mjs` 现为 229 项断言（含"学生令牌导出 403""后台导出含 roster/posts 且不含 sessions""未知图片键 404""真实图片键 200 且非空"）；本地用 `data/` 副本（连同 `campus.db-wal`/`campus.db-shm`，缺 WAL 会读到空库）跑通完整导出：`roster=10 posts=5 comments=8 post_likes=3 stickers=2 site_meta=1`，3 张图片按 `Content-Type` 存为 `png/jpg`。
 
+## 字段级加密（2026-12-01）
+
+- 个人文本字段（名册与上报中的姓名）以 **AES-256-GCM** 加密后入库，格式 `enc:v1:<iv hex>:<密文+tag hex>`，AAD 固定为 `campus-wall`；每个值独立随机 IV。
+- 密钥来自环境变量 `CAMPUS_DATA_KEY`（32 字节的 base64）。本地开发时 `scripts/dev-server.mjs` 会自动读取 `<数据目录>/data-key.txt`；两者都没有时**不加密**，明文照常读写，因此旧库、旧导出和未配置密钥的环境仍可运行。
+- 需要按姓名查重/匹配的地方不比对密文，而是比对 **HMAC-SHA256 盲索引** `name_hash`（消息 `name:` + 归一化姓名，归一化为去首尾空白并折叠连续空白）。`roster`、`roster_reports`、`roster_report_approvals`、`password_resets` 因此都新增了 `name_hash` 列（迁移 `drizzle/0016_encrypted_names.sql`）。没有密钥时 `name_hash` 写入 NULL，匹配退回明文比较。
+- 读取接口返回的一律是明文：`profile`、投稿作者、评论作者、私信、支持工单、名册上报、密码重置、后台用户检索都经过 `openText`/`openRows` 解密；后台用户检索改为先取 500 行再在内存中按学号/姓名/昵称匹配。
+- 有密文但缺少密钥时，接口返回 `数据已加密，但当前环境缺少 CAMPUS_DATA_KEY，无法解密`，不会静默返回空值。
+- 运维脚本 `scripts/db-crypt.mjs`（`node:crypto` + `node:sqlite`，无依赖）：
+  - `key` 生成 `<数据目录>/data-key.txt`（权限 600），已存在需 `--force`；
+  - `status` 统计各表密文/明文条数；
+  - `encrypt` 把历史明文姓名升级为密文并补写 `name_hash`（可反复执行，已加密的跳过）；
+  - `decrypt --yes` 还原明文并清空 `name_hash`，**仅用于本地排查**。
+  两种操作都在单个 `BEGIN`/`COMMIT` 内完成，失败整体回滚；运行前先停服务并 `export-backup` 备份。
+- 备份导出 `data.json` 里这些字段是密文，重新导入时必须使用同一把密钥；**密钥丢失后密文无法恢复**，请与数据库分开保存（例如放到部署平台的环境变量/密钥管理里）。
+- 与 Node 脚本的互通已验证：用 `db-crypt encrypt` 加密的库，Worker 用 `CAMPUS_DATA_KEY` 启动后登录仍能拿到正确的中文姓名（逐字与原值一致），说明 WebCrypto 与 `node:crypto` 的密文格式一致。
+- 验证：`node scripts/session-test.mjs` 现为 248 项断言，整个回归在 `CAMPUS_DATA_KEY` 开启下运行，覆盖"名册导入后库里是 `enc:v1:` 密文且不含明文""`name_hash` 为 64 位十六进制""按姓名注册校验""后台检索返回明文姓名""上报审核入名册仍为密文""密码重置存密文并可完成"。`db-crypt` 在 `data/` 副本上实测：加密 10 条 → 状态 10 密文/0 明文 → 解密 10 条 → 0 密文/10 明文。
+
 ## 多账号可见性与数据源诊断（2026-11-30）
 
 - 真实 Worker 回归覆盖三个账号读取相同公共投稿列表、实名/匿名/昵称投稿及 24 条分页边界；未发现按作者隔离投稿的逻辑。

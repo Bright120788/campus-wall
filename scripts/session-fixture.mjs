@@ -43,6 +43,8 @@ const env = {
     async get(key) { const object=objects.get(key); return object ? {body:object.bytes.slice(),httpMetadata:object.httpMetadata} : null; },
     async delete(key) { objects.delete(key); }},
   ADMIN_EMAIL:'owner@example.test',
+  // 32-byte key so the suite exercises real AES-GCM encryption and the name blind index.
+  CAMPUS_DATA_KEY:Buffer.from('campus-wall-fixture-test-key-32b').toString('base64'),
   CAMPUS_OWNER:JSON.stringify({student:'owner',name:'Owner',adminHash:stored,studentHash:stored}),
   CAMPUS_DELEGATE:JSON.stringify({student:'delegate',hash:stored}),
 };

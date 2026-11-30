@@ -141,6 +141,14 @@ async function hashFor(password, role) {
 }
 
 const adminEmail = process.env.ADMIN_EMAIL || 'owner@campus.local';
+// 字段级加密：密钥优先取环境变量，其次取数据目录下的 data-key.txt（已被 .gitignore 排除）。
+// 生成一个：node scripts/db-crypt.mjs key
+const dataKeyFile = path.join(dataDir, 'data-key.txt');
+const dataKey = (() => {
+  const fromEnv = (process.env.CAMPUS_DATA_KEY || '').trim();
+  if (fromEnv) return fromEnv;
+  try { return fs.readFileSync(dataKeyFile, 'utf8').trim() || null; } catch { return null; }
+})();
 const initialCredentials = readCredentials();
 const initialHashes = {
   adminHash: await hashFor(initialCredentials.adminPassword, 'owner'),
@@ -264,6 +272,7 @@ async function currentEnv() {
         DB: d1,
         BUCKET: bucket,
         ADMIN_EMAIL: adminEmail,
+        ...(dataKey ? { CAMPUS_DATA_KEY: dataKey } : {}),
         CAMPUS_OWNER: JSON.stringify({
           student: '20269999',
           name: '站点所有者',

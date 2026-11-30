@@ -195,6 +195,32 @@ try {
   assert.equal((await call('login',{view:'admin',headers:ownerHeaders,data:{student:'owner',password:rotatedOwner}})).status,200); assertions++;
   db.prepare('UPDATE sessions SET expires=0 WHERE token=?').run(b.hash);
   await expect('posts',{token:b.token},401);
+  // ── 字段级加密：姓名以密文落库，接口返回明文，盲索引保证注册与找回密码仍可用 ──
+  const secretName='隐私 测试';
+  assert.equal((await call('roster',{view:'admin',token:rotateOwner.token,headers:ownerHeaders,data:{rows:[{student:'enc1001',name:secretName},{student:'enc1002',name:'备份 名单'}]}})).status,200); assertions++;
+  const storedName=db.prepare('SELECT name,name_hash FROM roster WHERE student=?').get('enc1001');
+  assert.ok(storedName.name.startsWith('enc:v1:'),'name must be stored as ciphertext'); assertions++;
+  assert.ok(!storedName.name.includes('隐私'),'plaintext name must not remain in the database'); assertions++;
+  assert.match(storedName.name_hash,/^[a-f0-9]{64}$/); assertions++;
+  const search=await (await call('admin/users?q='+encodeURIComponent('隐私'),{view:'admin',token:rotateOwner.token,headers:ownerHeaders})).json();
+  await expect('register',{data:{student:'enc1001',name:secretName,password:'Enc9xPassw0rd'}});
+  assert.equal((await call('register',{data:{student:'enc1002',name:'错误 姓名',password:'Enc9xPassw0rd'}})).status,401); assertions++;
+  assert.equal((await call('login',{data:{student:'enc1001',password:'Enc9xPassw0rd'}})).status,200); assertions++;
+  const searchAfter=await (await call('admin/users?q='+encodeURIComponent('隐私'),{view:'admin',token:rotateOwner.token,headers:ownerHeaders})).json();
+  assert.equal(search.users.length,0); assert.equal(searchAfter.users.length,1); assert.equal(searchAfter.users[0].name,secretName); assertions+=3;
+  await expect('password-resets',{data:{student:'enc1001',name:secretName}},202);
+  const resetName=db.prepare('SELECT id,name,name_hash FROM password_resets WHERE student=?').get('enc1001');
+  assert.ok(resetName.name.startsWith('enc:v1:') && /^[a-f0-9]{64}$/.test(resetName.name_hash)); assertions++;
+  await expect('password-resets/issue',{view:'admin',token:rotateOwner.token,headers:ownerHeaders,data:{id:resetName.id}});
+  // 上报 → 审核通过：名册里的姓名仍然是密文，管理员列表仍显示明文。
+  await expect('roster-reports',{data:{student:'enc2001',name:'上报 姓名'}},202);
+  const report=db.prepare('SELECT id,name FROM roster_reports WHERE student=?').get('enc2001');
+  assert.ok(report.name.startsWith('enc:v1:')); assertions++;
+  await expect('roster-reports/review',{view:'admin',token:rotateOwner.token,headers:ownerHeaders,data:{id:report.id,decision:'approve'}});
+  assert.ok(db.prepare('SELECT name FROM roster WHERE student=?').get('enc2001').name.startsWith('enc:v1:')); assertions++;
+  const approvedList=await (await call('admin/users?q=enc2001',{view:'admin',token:rotateOwner.token,headers:ownerHeaders})).json();
+  await expect('register',{data:{student:'enc2001',name:'上报 姓名',password:'Report9xPass'}});
+  assert.equal((await (await call('login',{data:{student:'enc2001',password:'Report9xPass'}})).json()).profile.name,'上报 姓名'); assertions++;
   // A real hosting gateway injects its own Authorization (identity JWT) on every request
   // and may rewrite ours; app auth must keep working through X-Campus-Token / cookie.
   const gatewayJwt='Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig';

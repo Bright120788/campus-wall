@@ -42,6 +42,57 @@ function equal(left, right) {
   return difference === 0;
 }
 
+// ── 字段级加密 ────────────────────────────────────────────────────────────
+// 姓名等个人文本以 AES-256-GCM 密文存储，格式 "enc:v1:<iv>:<密文>"，密钥只在
+// CAMPUS_DATA_KEY（base64，32 字节）里，不随数据库导出，因此拿到数据库副本也读不出姓名。
+// 需要精确比对的场景（注册、找回密码）用带密钥的 HMAC 盲索引 name_hash，
+// 数据库里从不出现明文姓名。未配置密钥时所有函数原样返回，旧库照常工作。
+const subtles = new Map();
+const base64Bytes = value => Uint8Array.from(atob(String(value).trim()), c => c.charCodeAt(0));
+async function subtleFor(env, usage) {
+  const raw = env?.CAMPUS_DATA_KEY;
+  if (!raw) return null;
+  const cacheKey = usage + ':' + raw;
+  if (subtles.has(cacheKey)) return subtles.get(cacheKey);
+  const bytes = base64Bytes(raw);
+  if (bytes.length !== 32) throw new Error('CAMPUS_DATA_KEY 必须是 32 字节的 base64');
+  const algorithm = usage === 'sign' ? { name: 'HMAC', hash: 'SHA-256' } : { name: 'AES-GCM' };
+  const promise = crypto.subtle.importKey('raw', bytes, algorithm, false, [usage]);
+  subtles.set(cacheKey, promise);
+  return promise;
+}
+const hexBytes = text => Uint8Array.from(text.match(/../g) ?? [], h => parseInt(h, 16));
+async function sealText(env, value) {
+  if (value === null || value === undefined || value === '') return value;
+  const key = await subtleFor(env, 'encrypt');
+  if (!key) return value;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: encoder.encode('campus-wall') }, key, encoder.encode(String(value)));
+  return 'enc:v1:' + hex(iv) + ':' + hex(sealed);
+}
+async function openText(env, value) {
+  if (typeof value !== 'string' || !value.startsWith('enc:v1:')) return value;
+  const key = await subtleFor(env, 'decrypt');
+  if (!key) throw new Error('数据已加密，但当前环境缺少 CAMPUS_DATA_KEY，无法解密');
+  const [, , iv, body] = value.split(':');
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: hexBytes(iv), additionalData: encoder.encode('campus-wall') }, key, hexBytes(body));
+  return new TextDecoder().decode(plain);
+}
+const normalizeName = name => String(name).trim().replace(/\s+/g, ' ');
+async function nameHash(env, name) {
+  if (!env?.CAMPUS_DATA_KEY || !name) return null;
+  const key = await subtleFor(env, 'sign');
+  return hex(await crypto.subtle.sign('HMAC', key, encoder.encode('name:' + normalizeName(name))));
+}
+// Decrypt every listed text field of one row / a page of rows, leaving the SQL untouched.
+async function openFields(env, row, fields = ['name']) {
+  for (const field of fields) {
+    if (typeof row?.[field] === 'string') row[field] = await openText(env, row[field]);
+  }
+  return row;
+}
+const openRows = (env, rows, fields) => Promise.all(rows.map(row => openFields(env, row, fields)));
+
 async function readBody(request, limit) {
   if (Number(request.headers.get('Content-Length')) > limit) return null;
   const reader = request.body?.getReader();
@@ -142,7 +193,9 @@ async function route(request, env) {
   const admin = !!adminSession;
   const ownerAdmin = admin && adminSession.delegate === null && owner;
   const delegateAdmin = admin && adminSession.delegate !== null;
-  const profile = account ? { name: account.name, nickname: account.nickname } : null;
+  const profile = account
+    ? { name: await openText(env, account.name), nickname: account.nickname }
+    : null;
 
   // A password changed from the site itself wins over the configured hash, so the
   // publicly known starter password can be retired without redeploying.
@@ -207,14 +260,20 @@ async function route(request, env) {
     const after = url.searchParams.get('after') ?? '';
     if (query.length > 80 || after.length > 40) return error('搜索词或页码无效');
     const ownerStudent = env.CAMPUS_OWNER ? JSON.parse(env.CAMPUS_OWNER).student : '';
+    // 姓名是密文，无法在 SQL 里做包含匹配：取一段名册解密后再筛选。
     const { results } = await stmt(
-      `SELECT student,name,nickname FROM roster
-       WHERE student>? AND (password IS NOT NULL OR student=?)
-         AND (instr(lower(student),lower(?))>0 OR instr(lower(name),lower(?))>0 OR instr(lower(nickname),lower(?))>0)
-       ORDER BY student LIMIT 31`,
-      after, ownerStudent, query, query, query
+      'SELECT student,name,nickname FROM roster WHERE student>? AND (password IS NOT NULL OR student=?) ORDER BY student LIMIT 500',
+      after, ownerStudent
     ).all();
-    return json({ users:results.slice(0,30), next:results.length === 31 ? results[29].student : null });
+    const users = [];
+    for (const row of results) {
+      if (users.length === 30) break;
+      const name = await openText(env, row.name);
+      const haystack = [row.student, name, row.nickname ?? ''].join(' ').toLowerCase();
+      if (query && !haystack.includes(query.toLowerCase())) continue;
+      users.push({ ...row, name });
+    }
+    return json({ users, next: results.length === 500 || results.length === 0 ? null : users.at(-1)?.student ?? null });
   }
   if (!write && path === '/api/admin/export') {
     // Full, admin-only data dump so the content can be backed up before any migration.
@@ -261,7 +320,7 @@ async function route(request, env) {
       'SELECT p.id,p.body,p.created,p.anonymous,p.public_nickname,p.student,r.name,p.deleted_at AS deletedAt,(p.image_key IS NOT NULL) AS hasImage FROM posts p JOIN roster r ON r.student=p.student WHERE p.id<? ORDER BY p.id DESC LIMIT 25',
       before
     ).all();
-    return json({ posts: results.slice(0, 24), next: results.length === 25 ? results[23].id : null });
+    return json({ posts: await openRows(env, results.slice(0, 24)), next: results.length === 25 ? results[23].id : null });
   }
   if (!write && path === '/api/admin/stickers') {
     if (!admin) return error('需要管理员权限', 403);
@@ -271,7 +330,7 @@ async function route(request, env) {
       'SELECT s.id,s.created,s.student,r.name,1 AS hasImage FROM stickers s JOIN roster r ON r.student=s.student WHERE s.id<? AND s.created>? ORDER BY s.id DESC LIMIT 25',
       before, now - stickerAge
     ).all();
-    return json({ stickers: results.slice(0, 24), next: results.length === 25 ? results[23].id : null });
+    return json({ stickers: await openRows(env, results.slice(0, 24)), next: results.length === 25 ? results[23].id : null });
   }
   if (!write && path === '/api/posts/popular') {
     if (!account) return error('请登录后查看热门投稿', 401);
@@ -284,7 +343,7 @@ async function route(request, env) {
        WHERE p.deleted_at IS NULL ORDER BY ranking.likes DESC,p.id DESC LIMIT 10`,
       account.student
     ).all();
-    return json({ posts:results });
+    return json({ posts: await openRows(env, results, ['author']) });
   }
   if (!write && path === '/api/posts') {
     if (!account) return error('请登录后查看投稿', 401);
@@ -303,7 +362,10 @@ async function route(request, env) {
         ) AS commentPreview
        FROM posts p JOIN roster r ON r.student=p.student WHERE p.id<? AND p.deleted_at IS NULL ORDER BY p.id DESC LIMIT 25`, account.student, account.student, account.student, before
     ).all();
-    const posts = results.slice(0, 24).map(post => ({ ...post, commentPreview: JSON.parse(post.commentPreview) }));
+    const posts = await openRows(env, results.slice(0, 24), ['author']);
+    for (const post of posts) {
+      post.commentPreview = await openRows(env, JSON.parse(post.commentPreview), ['author']);
+    }
     return json({ posts, next: results.length === 25 ? results[23].id : null });
   }
   if (!write && path === '/api/posts/comments') {
@@ -321,7 +383,7 @@ async function route(request, env) {
        WHERE likes<? OR (likes=? AND id<?) ORDER BY likes DESC,id DESC LIMIT 21`,
       account.student, post, beforeLikes, beforeLikes, before
     ).all();
-    return json({ comments: results.slice(0, 20), next: results.length === 21 ? { id:results[19].id, likes:results[19].likes } : null });
+    return json({ comments: await openRows(env, results.slice(0, 20), ['author']), next: results.length === 21 ? { id:results[19].id, likes:results[19].likes } : null });
   }
   if (!write && path === '/api/stickers') {
     if (!account) return error('请先登录', 401);
@@ -380,7 +442,7 @@ async function route(request, env) {
        WHERE m.rank=1 AND m.id<? ORDER BY m.id DESC LIMIT 25`,
       account.student, account.student, account.student, account.student, account.student, before
     ).all();
-    return json({ messages: results.slice(0, 24), next: results.length === 25 ? results[23].id : null });
+    return json({ messages: await openRows(env, results.slice(0, 24)), next: results.length === 25 ? results[23].id : null });
   }
   if (!write && path === '/api/support/thread') {
     if (!admin && !account) return error('请先登录', 401);
@@ -412,7 +474,7 @@ async function route(request, env) {
       ? stmt('SELECT s.id,s.kind,s.body,s.created,s.reply,r.name,s.student FROM support s JOIN roster r ON r.student=s.student WHERE s.id<? ORDER BY s.id DESC LIMIT 25', before)
       : stmt('SELECT id,kind,body,created,reply FROM support WHERE student=? AND id<? ORDER BY id DESC LIMIT 25', account.student, before);
     const { results } = await query.all();
-    return json({ entries: results.slice(0, 24), next: results.length === 25 ? results[23].id : null });
+    return json({ entries: await openRows(env, results.slice(0, 24)), next: results.length === 25 ? results[23].id : null });
   }
   if (!write && path === '/api/roster-reports') {
     if (!admin) return error('需要管理员权限', 403);
@@ -423,7 +485,7 @@ async function route(request, env) {
       ? 'SELECT id,student,name,created,approved_at FROM roster_report_approvals WHERE id<? ORDER BY id DESC LIMIT 25'
       : 'SELECT id,student,name,created FROM roster_reports WHERE id<? ORDER BY id DESC LIMIT 25';
     const { results } = await stmt(query, before).all();
-    return json({ reports: results.slice(0, 24), next: results.length === 25 ? results[23].id : null });
+    return json({ reports: await openRows(env, results.slice(0, 24)), next: results.length === 25 ? results[23].id : null });
   }
   if (!write && path === '/api/password-resets') {
     if (!admin) return error('需要管理员权限', 403);
@@ -432,7 +494,7 @@ async function route(request, env) {
     const { results } = await stmt(
       'SELECT id,student,name,created,expires FROM password_resets WHERE id<? ORDER BY id DESC LIMIT 25', before
     ).all();
-    return json({ requests: results.slice(0, 24), next: results.length === 25 ? results[23].id : null });
+    return json({ requests: await openRows(env, results.slice(0, 24)), next: results.length === 25 ? results[23].id : null });
   }
   if (!write) return error('页面不存在', 404);
   if ((path === '/api/roster' || path === '/api/support/reply' || path === '/api/roster-reports/review' || path === '/api/password-resets/issue') && !admin) return error('需要管理员权限', 403);
@@ -528,9 +590,10 @@ async function route(request, env) {
     if (rate.count > 20) return error('提交次数过多，请稍后再试', 429);
     await stmt('DELETE FROM attempts WHERE expires<=?', now).run();
     const protectedStudent = env.CAMPUS_OWNER ? JSON.parse(env.CAMPUS_OWNER).student : '';
+    const requestedHash = await nameHash(env, name);
     await stmt(
-      'INSERT INTO password_resets(student,name,created) SELECT student,name,? FROM roster WHERE student=? AND name=? AND student<>? AND password IS NOT NULL ON CONFLICT(student) DO NOTHING',
-      now, student, name, protectedStudent
+      'INSERT INTO password_resets(student,name,name_hash,created) SELECT student,name,?,? FROM roster WHERE student=? AND (name_hash=? OR name=?) AND student<>? AND password IS NOT NULL ON CONFLICT(student) DO NOTHING',
+      requestedHash, now, student, requestedHash, name, protectedStudent
     ).run();
     return json({ ok: true }, 202);
   }
@@ -540,7 +603,7 @@ async function route(request, env) {
     const expires = now + 30 * 60000;
     const protectedStudent = env.CAMPUS_OWNER ? JSON.parse(env.CAMPUS_OWNER).student : '';
     const result = await stmt(
-      'UPDATE password_resets SET code_hash=?,expires=? WHERE id=? AND student<>? AND (expires IS NULL OR expires<=?) AND EXISTS (SELECT 1 FROM roster WHERE roster.student=password_resets.student AND roster.name=password_resets.name AND roster.password IS NOT NULL)',
+      'UPDATE password_resets SET code_hash=?,expires=? WHERE id=? AND student<>? AND (expires IS NULL OR expires<=?) AND EXISTS (SELECT 1 FROM roster WHERE roster.student=password_resets.student AND (roster.name_hash IS password_resets.name_hash OR roster.name=password_resets.name) AND roster.password IS NOT NULL)',
       await digest(code), expires, data.id, protectedStudent, now
     ).run();
     if (result.meta.changes !== 1) return error('申请不可处理，或已有有效重置码', 409);
@@ -559,7 +622,7 @@ async function route(request, env) {
     const stored = salt + ':' + await passwordHash(password, salt);
     const usableAt = Date.now();
     const [updated] = await db.batch([
-      stmt('UPDATE roster SET password=? WHERE student=? AND password IS NOT NULL AND EXISTS (SELECT 1 FROM password_resets WHERE student=roster.student AND name=roster.name AND code_hash=? AND expires>?)', stored, student, codeHash, usableAt),
+      stmt('UPDATE roster SET password=? WHERE student=? AND password IS NOT NULL AND EXISTS (SELECT 1 FROM password_resets WHERE student=roster.student AND (name_hash IS roster.name_hash OR name=roster.name) AND code_hash=? AND expires>?)', stored, student, codeHash, usableAt),
       stmt('DELETE FROM sessions WHERE student=? AND EXISTS (SELECT 1 FROM roster WHERE student=? AND password=?)', student, student, stored),
       stmt('DELETE FROM password_resets WHERE student=? AND code_hash=? AND EXISTS (SELECT 1 FROM roster WHERE student=? AND password=?)', student, codeHash, student, stored),
     ]);
@@ -579,7 +642,10 @@ async function route(request, env) {
     ).first();
     if (rate.count > 20) return error('提交次数过多，请稍后再试', 429);
     await stmt('DELETE FROM attempts WHERE expires<=?', now).run();
-    await stmt('INSERT INTO roster_reports(student,name,created) VALUES(?,?,?) ON CONFLICT(student,name) DO NOTHING', student, name, now).run();
+    const reportHash = await nameHash(env, name);
+    const storedName = await sealText(env, name);
+    const duplicate = await stmt('SELECT 1 FROM roster_reports WHERE student=? AND (name_hash IS ? OR name=?)', student, reportHash, storedName).first();
+    if (!duplicate) await stmt('INSERT INTO roster_reports(student,name,name_hash,created) VALUES(?,?,?,?)', student, storedName, reportHash, now).run();
     return json({ ok: true }, 202);
   }
 
@@ -593,14 +659,14 @@ async function route(request, env) {
     const protectedStudent = env.CAMPUS_OWNER ? JSON.parse(env.CAMPUS_OWNER).student : '';
     const [, , removed] = await db.batch([
       stmt(
-        'INSERT INTO roster(student,name) SELECT student,name FROM roster_reports WHERE id=? AND student<>? ON CONFLICT(student) DO UPDATE SET name=excluded.name WHERE roster.password IS NULL',
+        'INSERT INTO roster(student,name,name_hash) SELECT student,name,name_hash FROM roster_reports WHERE id=? AND student<>? ON CONFLICT(student) DO UPDATE SET name=excluded.name,name_hash=excluded.name_hash WHERE roster.password IS NULL',
         id, protectedStudent
       ),
       stmt(
-        `INSERT INTO roster_report_approvals(report_id,student,name,created,approved_at)
-         SELECT report.id,report.student,report.name,report.created,?
+        `INSERT INTO roster_report_approvals(report_id,student,name,name_hash,created,approved_at)
+         SELECT report.id,report.student,report.name,report.name_hash,report.created,?
          FROM roster_reports report JOIN roster r ON r.student=report.student
-         WHERE report.id=? AND report.student<>? AND r.name=report.name AND r.password IS NULL`,
+         WHERE report.id=? AND report.student<>? AND (r.name_hash IS report.name_hash OR r.name=report.name) AND r.password IS NULL`,
         now, id, protectedStudent
       ),
       stmt('DELETE FROM roster_reports WHERE id=? AND EXISTS (SELECT 1 FROM roster_report_approvals WHERE report_id=?)', id, id),
@@ -617,7 +683,7 @@ async function route(request, env) {
       const name = clean(row?.name, 40);
       if (!student || !name || seen.has(student)) return error('该批名册存在空字段或重复学号');
       seen.add(student);
-      batch.push(stmt('INSERT INTO roster(student,name) VALUES(?,?) ON CONFLICT(student) DO NOTHING', student, name));
+      batch.push(stmt('INSERT INTO roster(student,name,name_hash) VALUES(?,?,?) ON CONFLICT(student) DO NOTHING', student, await sealText(env, name), await nameHash(env, name)));
     }
     const results = await db.batch(batch);
     return json({ added: results.reduce((sum, result) => sum + result.meta.changes, 0) });
@@ -671,13 +737,15 @@ async function route(request, env) {
         ? error('站点所有者需通过平台账号登录，只填密码无法进入后台。', 403)
         : error('管理员密码不正确。后台密码由服务端 credentials.json / CAMPUS_OWNER / CAMPUS_DELEGATE 决定，与学生密码不同。', 401);
     }
-    let row = await stmt('SELECT name,password,nickname FROM roster WHERE student=?', student).first();
+    let row = await stmt('SELECT name,name_hash,password,nickname FROM roster WHERE student=?', student).first();
     let verifiedHash = row?.password;
     if (register) {
-      if (!row || row.name !== name || row.password) return error('学号和姓名无法用于注册，请检查信息或尝试登录', 401);
+      const requestedHash = await nameHash(env, name);
+      const nameMatches = row && (requestedHash ? row.name_hash === requestedHash : row.name === name);
+      if (!row || !nameMatches || row.password) return error('学号和姓名无法用于注册，请检查信息或尝试登录', 401);
       const salt = random();
       const stored = salt + ':' + await passwordHash(password, salt);
-      const updated = await stmt('UPDATE roster SET password=? WHERE student=? AND name=? AND password IS NULL', stored, student, name).run();
+      const updated = await stmt('UPDATE roster SET password=? WHERE student=? AND (name_hash IS ? OR name=?) AND password IS NULL', stored, student, requestedHash, name).run();
       verifiedHash = stored;
       if (updated.meta.changes !== 1) return error('无法注册，请尝试登录', 409);
     } else {
@@ -687,8 +755,8 @@ async function route(request, env) {
       if (!equal(expected, actual) || !stored) return error('学号或密码错误', 401);
       if (special) {
         row = await stmt(
-          'INSERT INTO roster(student,name) VALUES(?,?) ON CONFLICT(student) DO UPDATE SET name=excluded.name RETURNING name,nickname',
-          student, configured.name
+          'INSERT INTO roster(student,name,name_hash) VALUES(?,?,?) ON CONFLICT(student) DO UPDATE SET name=excluded.name,name_hash=excluded.name_hash RETURNING name,nickname',
+          student, await sealText(env, configured.name), await nameHash(env, configured.name)
         ).first();
       }
     }
@@ -708,7 +776,7 @@ async function route(request, env) {
     if (inserted.meta.changes !== 1) return error('学号或密码错误', 401);
     const headers = new Headers();
     headers.append('Set-Cookie', setSession('campus_session', session, sessionTime, secureCookies));
-    return json({ profile: { name: row.name, nickname: row.nickname }, admin: false, session }, 200, headers);
+    return json({ profile: { name: await openText(env, row.name), nickname: row.nickname }, admin: false, session }, 200, headers);
   }
 
   if (path === '/api/logout') {
