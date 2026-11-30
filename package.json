@@ -5,6 +5,11 @@
   "type": "module",
   "description": "北京十一学校校园墙",
   "scripts": {
-    "start": "node scripts/dev-server.mjs"
+    "start": "node scripts/dev-server.mjs",
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/session-test.mjs",
+    "test:browser": "node scripts/session-browser-test.mjs",
+    "test:ui": "node scripts/ui-smoke.mjs",
+    "pr": "node scripts/pr.mjs"
   }
 }
