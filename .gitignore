@@ -27,3 +27,6 @@ seed/
 test_namelist.txt
 artifacts/
 backups/
+
+data-key.txt
+backups/
