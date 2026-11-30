@@ -1,0 +1,163 @@
+// Real worker integration tests: all database/storage state stays in memory.
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import worker from '../worker.mjs';
+import { createSessionFixture } from './session-fixture.mjs';
+
+const { db, env, password } = await createSessionFixture();
+const origin = 'https://campus.example.test';
+const ownerHeaders = {'oai-authenticated-user-email':'owner@example.test','oai-authenticated-user-id':'trusted-owner'};
+let assertions=0;
+async function call(path,{view='student',token,cookie,authorization,headers={},data}={}) {
+  const requestHeaders = new Headers({'X-Campus-View':view,...headers});
+  if (token !== undefined) requestHeaders.set('X-Campus-Token',token);
+  if (cookie) requestHeaders.set('Cookie',cookie);
+  if (authorization !== undefined) requestHeaders.set('Authorization',authorization);
+  if (data !== undefined) { requestHeaders.set('Content-Type','application/json'); requestHeaders.set('Origin',origin); }
+  return worker.fetch(new Request(origin+'/api/'+path,{method:data===undefined?'GET':'POST',headers:requestHeaders,body:data===undefined?undefined:JSON.stringify(data)}),env);
+}
+async function expect(path,options,status=200) {
+  const response=await call(path,options);
+  assert.equal(response.status,status,`${path}: expected ${status}, got ${response.status}: ${await response.clone().text()}`);
+  assertions++;
+  return response;
+}
+async function login(student,options={}) {
+  const response=await expect('login',{...options,data:{student,password}});
+  const result=await response.json();
+  const admin=!!result.admin;
+  const token=admin?result.adminSession:result.session;
+  assert.match(token,/^[a-f0-9]{64}$/); assertions++;
+  const cookieName=admin?'campus_admin':'campus_session';
+  assert.ok(response.headers.get('set-cookie').includes(cookieName+'='+token)); assertions++;
+  assert.match(response.headers.get('set-cookie'),/HttpOnly; Secure; SameSite=Strict/); assertions++;
+  const hash=Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(token))).toString('hex');
+  const table=admin?'admin_sessions':'sessions';
+  const row=db.prepare(`SELECT expires FROM ${table} WHERE token=?`).get(hash);
+  assert.ok(row); assert.equal(db.prepare(`SELECT 1 FROM ${table} WHERE token=?`).get(token),undefined); assertions+=2;
+  const duration=admin?8*3600:7*86400;
+  assert.ok(Math.abs(row.expires-Date.now()-duration*1000)<10000); assertions++;
+  return {token,cookie:cookieName+'='+token,hash};
+}
+try {
+  const a=await login('s1');
+  for (const credentials of [{cookie:a.cookie},{token:a.token},{authorization:'Bearer '+a.token}]) {
+    const me=await (await expect('me',credentials)).json();
+    assert.equal(me.profile.name,'Student One'); assertions++;
+    for (const path of ['posts','posts/popular','messages','stickers']) await expect(path,credentials);
+  }
+  await expect('profile',{token:a.token,data:{nickname:'Fixture'}});
+  const b=await login('s2');
+  const old='0'.repeat(64);
+  const fresh=await login('s1',{cookie:a.cookie});
+  await expect('posts',{cookie:a.cookie,token:fresh.token});
+  await expect('posts',{cookie:'campus_session='+old,token:fresh.token});
+  const me=await (await expect('me',{cookie:b.cookie,token:fresh.token,authorization:'Bearer '+b.token})).json();
+  assert.equal(me.profile.name,'Student One','custom header wins over valid bearer and cookie'); assertions++;
+  await expect('posts',{cookie:fresh.cookie,token:old,authorization:'Bearer '+fresh.token},401);
+  await expect('posts',{cookie:fresh.cookie,token:'invalid'},401);
+  await expect('posts',{cookie:fresh.cookie,authorization:'Bearer invalid'},401);
+  await expect('posts?token='+fresh.token,{},401);
+  await expect('posts',{},401);
+  await expect('posts',{token:a.token},401);
+
+  // Actual writes, object storage and message recipient checks.
+  await expect('posts',{token:b.token,data:{body:'Peer post',identity:'named'}},201);
+  const peerPost=Number(db.prepare('SELECT MAX(id) AS id FROM posts').get().id);
+  await expect('messages',{token:fresh.token,data:{postId:peerPost,body:'Hello'}},201);
+  const inbox=await (await expect('messages',{token:b.token})).json();
+  assert.ok(JSON.stringify(inbox).includes('Hello')); assertions++;
+  await expect('messages/thread?postId='+peerPost,{token:fresh.token});
+  const image=Buffer.from([137,80,78,71,13,10,26,10,0]).toString('base64');
+  await expect('posts',{token:fresh.token,data:{body:'Image',identity:'named',image}},201);
+  const imagePost=Number(db.prepare('SELECT MAX(id) AS id FROM posts').get().id);
+  const media=await expect('media/posts/'+imagePost,{token:fresh.token});
+  assert.equal(media.headers.get('content-type'),'image/png');
+  assert.equal(Buffer.from(await media.arrayBuffer()).toString('base64'),image); assertions+=2;
+  await expect('media/posts/'+imagePost,{},401);
+  await expect('media/posts/'+imagePost+'?token='+fresh.token,{},401);
+
+  // Every student sees the same shared wall, including anonymous/nickname posts.
+  db.prepare('INSERT INTO roster(student,name,password,nickname) SELECT ?,?,password,? FROM roster WHERE student=?').run('s3','Student Three','Third','s1');
+  const third=await login('s3');
+  for (const [credentials,identity] of [[fresh,'named'],[b,'anonymous'],[third,'nickname']]) {
+    await expect('posts',{token:credentials.token,data:{body:'Shared visibility '+identity,identity}},201);
+  }
+  // Cross the page boundary so equality cannot hide an account-specific cursor bug.
+  for(let i=0;i<25;i++) db.prepare('INSERT INTO posts(student,anonymous,body,category,created) VALUES(?,?,?,?,?)').run('s3',0,'Pagination '+i,'',Date.now());
+  async function sharedIds(credentials) {
+    const ids=[]; let cursor;
+    do {
+      const result=await (await expect('posts'+(cursor?'?before='+cursor:''),{token:credentials.token})).json();
+      ids.push(...result.posts.map(post=>post.id)); cursor=result.next;
+    } while(cursor);
+    return ids;
+  }
+  const allIds=db.prepare('SELECT id FROM posts WHERE deleted_at IS NULL ORDER BY id DESC').all().map(row=>row.id);
+  for(const credentials of [fresh,b,third]) { assert.deepEqual(await sharedIds(credentials),allIds,'all accounts see all authors across pages'); assertions++; }
+
+  // Public data-source fingerprint: proves whether two URLs share one database.
+  const status=await (await expect('status',{})).json();
+  assert.match(status.instance,/^[a-f0-9]{16}$/); assertions++;
+  assert.equal(status.admin.ownerConfigured,true); assert.equal(status.admin.delegateConfigured,true); assertions+=2;
+  assert.equal(status.data.registered,db.prepare('SELECT COUNT(*) AS n FROM roster WHERE password IS NOT NULL').get().n); assertions++;
+  assert.equal(status.data.posts,db.prepare('SELECT COUNT(*) AS n FROM posts WHERE deleted_at IS NULL').get().n); assertions++;
+  assert.equal((await (await expect('status',{})).json()).instance,status.instance); assertions++;
+  const statusText=JSON.stringify(status);
+  const storedPass=db.prepare("SELECT password FROM roster WHERE student='s1'").get().password;
+  for(const secret of ['Student One','Student Three','fixture-salt',storedPass]) { assert.equal(statusText.includes(secret),false,'status leaks '+secret); assertions++; }
+  const wrong=await call('login',{view:'admin',data:{student:'delegate',password:'wrong-password'}});
+  assert.equal(wrong.status,401); assert.match((await wrong.json()).error,/管理员密码不正确/); assertions+=2;
+
+  const delegate=await login('delegate',{view:'admin'});
+  for (const credentials of [{cookie:delegate.cookie},{token:delegate.token}]) {
+    const me=await (await expect('me',{view:'admin',...credentials})).json();
+    assert.equal(me.admin,true); assert.equal(me.delegateAdmin,true); assertions+=2;
+    await expect('admin/posts',{view:'admin',...credentials});
+    await expect('media/posts/'+imagePost,{view:'admin',...credentials});
+  }
+  await expect('admin/team',{view:'admin',token:delegate.token},403);
+  await expect('admin/posts',{token:fresh.token},403);
+  await expect('posts',{view:'admin',cookie:fresh.cookie},401);
+  await expect('posts',{token:delegate.token},401);
+  await expect('admin/posts',{view:'admin',token:fresh.token},403);
+  await expect('admin/posts',{view:'student',cookie:delegate.cookie},403);
+  await expect('media/posts/'+imagePost,{view:'student',cookie:delegate.cookie},401);
+  await expect('media/posts/'+imagePost,{view:'admin',cookie:fresh.cookie},401);
+  await expect('admin/posts',{view:'admin',cookie:'campus_admin='+old,token:delegate.token});
+  await expect('admin/posts',{view:'admin',cookie:delegate.cookie,token:old},403);
+  const studentMe=await (await expect('me',{cookie:fresh.cookie+'; '+delegate.cookie})).json();
+  assert.equal(studentMe.admin,false); assertions++;
+  const adminMe=await (await expect('me',{view:'admin',cookie:fresh.cookie+'; '+delegate.cookie})).json();
+  assert.equal(adminMe.profile,null); assertions++;
+
+  const owner=await login('owner',{view:'admin',headers:ownerHeaders});
+  await expect('admin/team',{view:'admin',token:owner.token,headers:ownerHeaders});
+  await expect('admin/posts',{view:'admin',token:owner.token},403);
+  await expect('media/posts/'+imagePost,{view:'admin',token:owner.token},401);
+  const noIdentity=await (await expect('me',{view:'admin',token:owner.token})).json();
+  assert.equal(noIdentity.admin,false); assert.equal(noIdentity.ownerAdmin,false); assertions+=2;
+  await expect('admin/posts',{view:'admin',token:owner.token,headers:{'oai-authenticated-user-email':'other@example.test','oai-authenticated-user-id':'other'}},403);
+  await expect('admin/posts',{view:'admin',headers:ownerHeaders},403);
+
+  await expect('logout',{cookie:'campus_session='+old,token:fresh.token,data:{}});
+  await expect('posts',{token:fresh.token},401);
+  await expect('posts',{cookie:fresh.cookie},401);
+  await expect('admin/posts',{view:'admin',token:delegate.token});
+  await expect('logout',{view:'admin',cookie:'campus_admin='+old,token:delegate.token,data:{}});
+  await expect('admin/posts',{view:'admin',token:delegate.token},403);
+  await expect('posts',{token:b.token});
+  const revoked=await login('delegate',{view:'admin'});
+  await expect('admin/team/remove',{view:'admin',token:owner.token,headers:ownerHeaders,data:{student:'delegate'}});
+  await expect('admin/posts',{view:'admin',token:revoked.token},403);
+  await expect('media/posts/'+imagePost,{view:'admin',token:revoked.token},401);
+  const cookieStudent=await login('s2');
+  await expect('logout',{cookie:cookieStudent.cookie,data:{}});
+  await expect('posts',{token:cookieStudent.token},401);
+  await expect('admin/posts',{view:'admin',cookie:owner.cookie,headers:ownerHeaders});
+  await expect('logout',{view:'admin',cookie:owner.cookie,headers:ownerHeaders,data:{}});
+  await expect('admin/posts',{view:'admin',token:owner.token,headers:ownerHeaders},403);
+  db.prepare('UPDATE sessions SET expires=0 WHERE token=?').run(b.hash);
+  await expect('posts',{token:b.token},401);
+  console.log(`PASS: ${assertions} real-worker session assertions; SQLite :memory: + in-memory R2; no persistent data touched.`);
+} finally { db.close(); }

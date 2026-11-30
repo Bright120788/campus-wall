@@ -1,0 +1,78 @@
+# 北京十一学校校园墙
+
+## 文件
+- ui.mjs：学生端和管理后台的页面、样式和交互
+- worker.mjs：Cloudflare Worker，负责登录、投稿、评论、私信和后台接口
+- drizzle/：数据库结构与按顺序应用的 SQL 迁移（当前到 0014）
+- scripts/build.sh、scripts/build.mjs：构建脚本
+- scripts/dev-server.mjs：本地 Node + SQLite/R2 开发服务
+- scripts/campus-data.mjs：数据库状态检查与账号/投稿的增量合并（默认只预演）
+- scripts/credentials.mjs：查看本地管理员凭据，或为线上环境生成 CAMPUS_OWNER / CAMPUS_DELEGATE 哈希
+
+## 构建
+在项目目录运行 `node scripts/build.mjs`（跨平台，无额外依赖），或沿用 `bash scripts/build.sh`。构建结果是 `dist/server/index.js`，并包含部署配置及全部 SQL 迁移。
+
+## 本地开发与前端验证
+
+- 使用 Node.js 22.13+ 或 24，运行 `node scripts/dev-server.mjs`，默认地址为 `http://127.0.0.1:8787`。修改源码后需重启该进程；当前服务不提供热更新。
+- 数据目录由项目根目录的 `.campus-data-dir` 固定：首次运行写入实际目录（优先 `CAMPUS_DATA_DIR`，否则 `data/` 存在就用 `data/`，不存在用 `.dev/`），之后即使新增或删除 `data/` 也不会悄悄换成另一个数据库。启动日志会打印数据目录、数据库文件和凭据文件路径。
+- 本地服务自动应用迁移。不同数据目录是**不同的独立数据库**，不能把其中任意一份直接覆盖到线上；排查前先确认实际数据目录，并备份数据库及对应 R2 图片目录。
+- 仅当 `DEV_OWNER=1` 时才模拟站点所有者身份，默认不注入。此 Node 开发适配器不能替代生产部署配置。
+- 管理员后台密码来自数据目录中的 `credentials.json`（字段 `adminPassword`、`delegatePassword`），不是学生的注册密码，也不是名册里的密码哈希。启动日志会打印当前密码；设置 `HIDE_CREDENTIALS=1` 可隐藏。修改该文件后无需重启，下一次登录即生效。
+- `node scripts/campus-data.mjs status --data-dir data` 只读显示数据库路径、实例编号、账号/投稿数量和当前管理员密码来源；`merge --from <源目录> --to <目标目录>` 默认只预演，加 `--apply` 才会向目标库**增量**写入缺失的账号、缺失的注册密码、投稿、评论、点赞和图片，绝不覆盖目标已有密码或投稿。
+- Windows 安装 Microsoft Edge 后，运行 `node scripts/ui-smoke.mjs`。可通过 `EDGE_PATH` 指定浏览器路径；测试使用独立 HTTP 夹具和临时浏览器配置，不访问项目数据库。
+- 回归覆盖访客隐私、登录/注册切换、动态与热门列表、点赞、投稿表单、主题持久化、320/390/768px 无横向溢出、管理页隔离，以及浏览器运行时/CSP 错误。截图输出到 `artifacts/`，内容是测试夹具而非真实用户数据。
+
+## 系统结构与本次界面设计
+
+- `ui.mjs` 导出页面、样式、客户端脚本及校标，由 Worker 同源提供，不依赖前端框架、CDN 或第三方字体。
+- `worker.mjs` 负责 `/api/*`，D1 储存关系数据，R2 储存图片；学生与管理员使用独立会话及 `X-Campus-View` 视图标识。
+- 学生主页采用校园蓝、浅灰背景、卡片布局、欢迎区、动态/帮助双栏和响应式单栏；24 小时贴图区及热门列表仍按原有权限展示。
+- 提供深浅主题切换，首次跟随系统、手动选择本地保存。访客只显示登录引导，不显示真实投稿。
+- 视觉参考 https://bndspace.cn/ 的校园色系与卡片语言，未复制其标志、内容或业务功能。
+
+## 登录会话修复与回归
+
+- 浏览器使用 `X-Campus-Token` 传输本站会话，避免托管网关改写 `Authorization`；显式本站凭证优先于 Cookie，无效显式凭证不降级到其他账号。学生端、后台各用独立 sessionStorage 键和会话，退出只清理当前角色。
+- 登录后用 `/api/me` 再验证，成功后才显示登录状态。Cookie 仍为 HttpOnly/Secure；若浏览器拒绝 Cookie，则本标签页通过 sessionStorage 维持登录。若同时禁用会话存储，内存回退仅限当前页面，刷新后需重新登录。
+- API 与图片 URL 不再接受或包含完整会话 token；图片以带鉴权头的 fetch 读取，再显示 Blob URL，节点移除后释放。图片 CSP 只额外放行 `blob:`。
+- 所有者后台会话每次仍需可信平台身份，平台身份缺失时拒绝授权；代理管理员仍按配置和撤销记录检查。
+- `node scripts/session-test.mjs`：真实 Worker + 全部迁移 + SQLite 内存库 + 内存 R2，覆盖凭证优先级、过期/撤销、角色隔离、登录登出、资料、投稿、私信、图片及所有者身份校验，不读取或写入现有业务库。
+- `node scripts/session-browser-test.mjs`：真实 Worker 浏览器集成，模拟 Set-Cookie 丢失与 Authorization 改写，验证登录、资料保存、带图投稿、刷新及退出，并检查请求 URL 不泄露完整凭证。
+- 线上只读诊断：同一有效学生凭证 + X-Campus-Token，在没有应用 Cookie 时 `/api/me` 返回已登录；加上无效旧 `campus_session` Cookie 后，同一接口返回 profile=null（HTTP 仍为 200）。已在线确证旧 Cookie 遮蔽新凭证，而不只是推测。测试会话已退出撤销。授权学生账号可通过 `X-Campus-Token` 读取 me/posts/popular/messages/stickers，而仅通过 Authorization 无法识别；授权管理员账号在无平台所有者身份的直接请求中返回 401，未绕过身份校验或重置密码。正式后台验证需在浏览器完成站点所有者平台登录（如该账号为所有者）。
+- 当前仓库不含 WorkBuddy 发布 CLI 或部署凭证；构建成功不代表线上自动更新。请通过已有 WorkBuddy 应用的发布入口更新同一站点，发布后再用原分享链接验证。无需改数据库结构、重置用户密码或清空数据。
+
+## 管理员登录、连接异常与跨网络数据一致性（2026-11-30 晚）
+
+- 后台管理员登录失败的原因已定位：后台密码历来取自服务端 `CAMPUS_OWNER.adminHash` / `CAMPUS_DELEGATE.hash`，本地由 `data/credentials.json` 生成；该文件曾被写成随机值，因此学生账号还能登录，管理员密码却与预期不一致。
+- 修复：本地 `credentials.json` 统一为开发默认密码（该文件不入库，见 `.gitignore`）；开发服务器改为按文件修改时间重载凭据、只在空库时播种、不再每次启动改写名册密码哈希；启动日志明确打印数据目录、数据库路径和当前管理员密码，避免再次误判。
+- 后台登录失败现在返回可操作的信息：密码不匹配时说明“后台密码由 credentials.json / CAMPUS_OWNER / CAMPUS_DELEGATE 决定”，站点所有者缺少平台身份时单独提示，而不是笼统的“学号或密码错误”。
+- 新增公开只读接口 `GET /api/status`：返回实例编号、名册/已注册/可见投稿数量、最新投稿时间、贴图数量，以及是否配置了所有者/代理管理员。它不含姓名、学号或任何凭据，用来判断两个网址是否共用同一数据库（实例编号不同即不是同一库）。实例编号保存于新迁移 `drizzle/0014_site_meta.sql` 的 `site_meta` 表。
+- 网络或托管网关异常不再被当成“退出登录”：连接中断时保留会话，页面顶部显示“与服务器连接中断，登录状态不会因此丢失”，恢复后点刷新即可；只有服务器明确返回 401 才会清除本地会话，并提示“登录已过期，请重新登录”。这样不同网络下的偶发断连不会表现为账号或数据“消失”。
+- 验证：`node scripts/session-test.mjs` 现为 170 项真实 Worker 断言（新增 /api/status 无个人信息、实例编号稳定、管理员错误密码提示，以及三账号跨页共享列表）；`node scripts/session-browser-test.mjs` 与 `node scripts/ui-smoke.mjs` 均通过。另在数据副本上实测：代理管理员账号登录 200 且 `delegateAdmin=true`，学生账号登录 200，动态 5 条、后台 5 条，跨源 POST 仍为 403，测试会话已撤销，原 `data/campus.db` 未被改动。
+- 跨网络的账号差异属于“多个部署各自一个数据库”，代码无法自动合并。现提供 `scripts/campus-data.mjs merge` 做增量合并（默认预演），并用 `/api/status` 的实例编号确认是否同一库。线上仍需在 WorkBuddy 中重新发布本次构建，仓库内没有发布 CLI。
+- 线上后台密码由部署环境的 `CAMPUS_OWNER` / `CAMPUS_DELEGATE` 决定，与本地 `data/credentials.json` 无关。要设置线上密码，运行 `node scripts/credentials.mjs hash --password <新密码>`，把输出的两行写入部署平台环境变量后重新发布；`ADMIN_EMAIL` 必须是站点所有者平台账号的已验证邮箱。站点所有者后台登录仍需要平台身份，只有密码无法进入。
+- 判断“是不是换了数据库”的步骤：分别打开两个网址的 `/api/status`，比较 `instance`。相同即同一库；不同则是两套独立数据，需要备份后用 `campus-data.mjs merge` 合并或改回指向原库。
+
+## 多账号可见性与数据源诊断（2026-11-30）
+
+- 真实 Worker 回归覆盖三个账号读取相同公共投稿列表、实名/匿名/昵称投稿及 24 条分页边界；未发现按作者隔离投稿的逻辑。
+- 本机 `.dev/campus.db`、`data/campus.db`、`data/campus-clean.db`、`seed/campus.db` 的账号/投稿摘要相同：0003 在名册中但未设置密码，20260000 有密码，未删除投稿为编号 1～5。该结果不是线上数据库的直接审计，也不能证明原数据已被删除。
+- 线上授权 0002 读取到的帖子编号及创建时间与这些本地记录一致；前端脚本与当前本地版本一致。仅凭这些不能认定线上与本地数据库完全相同，更不能确定数据回退发生在哪里。
+- 要恢复疑似缺失账号/帖子，仍需用户确认 0003 原访问完整网址、当前网址与错误截图，并由原部署平台核对实际持久化存储/历史备份。禁止把当前种子库覆盖到现有数据库、重新播种或自动重置密码。
+
+## 预览站点与 8787 端口的归属（2026-11-30 夜）
+
+分享链接（形如 `https://<站点域名>/?sharecode=<码>`）由 WorkBuddy 的隧道代理到**本机 8787 端口上的开发服务**，不是独立的云端部署：
+
+- 该进程由 WorkBuddy 启动（`node --experimental-sqlite scripts/dev-server.mjs`，工作目录即本项目），并由它托管端口；外部再启动一个同类服务会被替换或抢占，表现为 `504 Gateway Timeout`。
+- 因此**不要**在与 WorkBuddy 预览并行时手动占用 8787 来“上线”。更新线上内容的正确做法是在 WorkBuddy 里重新运行/发布该应用，让它用自己的进程加载最新源码。
+- 判断线上是否已换成新构建，直接看 `GET /api/status`：返回 JSON 说明是新代码；返回 `{"error":"页面不存在"}` 说明仍在跑旧代码。再用 `instance` 与本地对比可确认是否同一数据库。
+- 同一目录可能同时被 WorkBuddy 内置助手操作（本次日志显示它删除过 `data/campus-clean.db`）。修改数据前先确认没有另一个代理正在写同一份库。
+
+## 部署
+当前源码面向 OpenAI Sites。运行环境需提供 D1 的 DB 绑定和 R2 的 BUCKET 绑定。新数据库应按文件名顺序应用 drizzle/ 中的全部迁移。部署到新站点时，在 .openai/hosting.json 中使用该站点自己的项目 ID。
+
+管理员配置通过服务端环境变量提供。ADMIN_EMAIL 是站点所有者邮箱。CAMPUS_OWNER 包含 student、name、adminHash、studentHash。可选的 CAMPUS_DELEGATE 包含 student、hash。哈希格式为 salt:hex，使用 PBKDF2-SHA256、100000 次迭代、32 字节输出。站点所有者的管理员登录依赖 Sites 提供的已验证身份。
+
+进入 /admin 后可导入 UTF-8 CSV 或 TSV 名册。表头可用「学号,姓名」，保留学号前导零。学生凭名册中的学号和姓名注册，再用学号和本站密码登录。

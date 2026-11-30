@@ -1,0 +1,10 @@
+{
+  "name": "campus-wall",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "北京十一学校校园墙",
+  "scripts": {
+    "start": "node scripts/dev-server.mjs"
+  }
+}

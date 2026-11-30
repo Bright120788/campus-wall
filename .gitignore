@@ -1,0 +1,28 @@
+﻿# 本地数据、构建产物与个人环境
+dist/
+.dev/
+data/
+seed/
+.tmp-verify/
+.campus-data-dir
+
+# 不要提交任何数据库或备份
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# 本地环境变量与密钥
+.env
+.env.*
+*.pem
+*.key
+
+# 本机 WorkBuddy 应用绑定信息（含本机路径）
+.wbapp_*.genie
+.workbuddy/
+
+# 测试与截图产物
+test_namelist.txt
+artifacts/
