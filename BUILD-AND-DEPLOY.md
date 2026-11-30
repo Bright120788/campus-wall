@@ -70,6 +70,14 @@
 - 图片等受保护资源同样先试 Cookie，401 再用令牌重试，且始终通过 `fetch` + `blob:` 展示，网址里不出现凭证。
 - 验证：`node scripts/session-test.mjs` 220 项断言（含 `HttpOnly; Secure; SameSite=Lax` 与 http 源不加 `Secure`）；`node scripts/session-browser-test.mjs` 两阶段真实 Edge 测试——阶段一模拟网关丢弃 Cookie（走令牌回退），阶段二保留 Cookie（存储无令牌、HttpOnly 对脚本不可见、刷新后仍登录、图片靠 Cookie 加载、退出后会话被撤销）。
 
+## 数据备份与导出（2026-12-01）
+
+- 新增 `GET /api/admin/export`（仅后台会话可用）：一次性导出全部业务数据——`roster`、`posts`、`comments`、`post_likes`、`comment_likes`、`stickers`、`messages`、`support`、`support_messages`、`admin_messages`、`roster_reports`、`roster_report_approvals`、`revoked_admins`、`staff_credentials`、`site_meta`，并返回图片索引 `media[{key,kind,id}]`。返回 `{version:1,exportedAt,instance,tables,media}`。**会话表 `sessions` / `admin_sessions` 不导出**——它们是凭据不是内容，导出文件泄露后也无法被用来登录。
+- 新增 `GET /api/admin/export/media?key=<对象键>`（仅后台会话可用）：只允许下载确实被投稿或贴图引用过的对象，找不到返回 404 `文件不存在`；响应带 `Cache-Control: no-store`。
+- 新增 `scripts/export-backup.mjs`（无依赖）：`node scripts/export-backup.mjs --base <站点> --student <管理员学号> --password <密码> [--sharecode <分享码>] [--out <目录>] [--no-media]`。脚本登录后台后把 `data.json` 与 `media/` 下的图片写到本地目录（默认 `backups/<时间戳>`），只打印表行数与图片数量，不打印密码或令牌；`backups/` 已在 `.gitignore` 中。
+- 迁移/重构前的标准动作：先 `export-backup` 备份，再改动；导出文件包含真实姓名与密码哈希，属于敏感数据，不要提交到仓库或外发。
+- 验证：`node scripts/session-test.mjs` 现为 229 项断言（含"学生令牌导出 403""后台导出含 roster/posts 且不含 sessions""未知图片键 404""真实图片键 200 且非空"）；本地用 `data/` 副本（连同 `campus.db-wal`/`campus.db-shm`，缺 WAL 会读到空库）跑通完整导出：`roster=10 posts=5 comments=8 post_likes=3 stickers=2 site_meta=1`，3 张图片按 `Content-Type` 存为 `png/jpg`。
+
 ## 多账号可见性与数据源诊断（2026-11-30）
 
 - 真实 Worker 回归覆盖三个账号读取相同公共投稿列表、实名/匿名/昵称投稿及 24 条分页边界；未发现按作者隔离投稿的逻辑。

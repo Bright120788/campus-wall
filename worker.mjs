@@ -216,6 +216,43 @@ async function route(request, env) {
     ).all();
     return json({ users:results.slice(0,30), next:results.length === 31 ? results[29].student : null });
   }
+  if (!write && path === '/api/admin/export') {
+    // Full, admin-only data dump so the content can be backed up before any migration.
+    // Session tables are deliberately excluded: they are credentials, not content.
+    if (!admin) return error('需要管理员权限', 403);
+    const dump = async table => {
+      try { return (await stmt('SELECT * FROM ' + table).all()).results; } catch { return []; }
+    };
+    const [roster, posts, comments, postLikes, commentLikes, stickers, messages, support, supportMessages, adminMessages, reports, approvals, revoked, staff, meta] = await Promise.all([
+      dump('roster'), dump('posts'), dump('comments'), dump('post_likes'), dump('comment_likes'),
+      dump('stickers'), dump('messages'), dump('support'), dump('support_messages'), dump('admin_messages'),
+      dump('roster_reports'), dump('roster_report_approvals'), dump('revoked_admins'), dump('staff_credentials'), dump('site_meta'),
+    ]);
+    const media = [
+      ...posts.filter(post => post.image_key).map(post => ({ key: post.image_key, kind: 'posts', id: post.id })),
+      ...stickers.filter(sticker => sticker.image_key).map(sticker => ({ key: sticker.image_key, kind: 'stickers', id: sticker.id })),
+    ];
+    return json({
+      version: 1,
+      exportedAt: now,
+      instance: meta.find(row => row.key === 'instance')?.value ?? null,
+      tables: { roster, posts, comments, post_likes: postLikes, comment_likes: commentLikes, stickers, messages, support, support_messages: supportMessages, admin_messages: adminMessages, roster_reports: reports, roster_report_approvals: approvals, revoked_admins: revoked, staff_credentials: staff, site_meta: meta },
+      media,
+    });
+  }
+  if (!write && path === '/api/admin/export/media') {
+    if (!admin) return error('需要管理员权限', 403);
+    const key = (url.searchParams.get('key') ?? '').trim();
+    if (!key || key.length > 200) return error('文件不存在', 404);
+    const known = await stmt('SELECT 1 AS found FROM posts WHERE image_key=? UNION SELECT 1 FROM stickers WHERE image_key=? LIMIT 1', key, key).first();
+    if (!known) return error('文件不存在', 404);
+    const object = await env.BUCKET.get(key);
+    if (!object) return error('文件不存在', 404);
+    return new Response(object.body, { headers: {
+      'Content-Type': object.httpMetadata?.contentType || 'application/octet-stream',
+      'Cache-Control': 'no-store',
+    } });
+  }
   if (!write && path === '/api/admin/posts') {
     if (!admin) return error('需要管理员权限', 403);
     const before = Number(url.searchParams.get('before') || Number.MAX_SAFE_INTEGER);
