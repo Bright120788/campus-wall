@@ -78,7 +78,7 @@ try {
   assert.ok(await evaluate('document.querySelector("#dialog").open'),'Hero CTA opens login');
   await evaluate('document.querySelector("#switch").click()');
   assert.ok(await evaluate('!!document.querySelector("input[name=name]")'),'Registration switch works');
-  await evaluate('document.querySelector("#switch").click(); document.querySelector("input[name=student]").value="20260001"; document.querySelector("input[name=password]").value="campus1234"; document.querySelector("#dialog-content form").requestSubmit(document.querySelector("#dialog-content .primary"))');
+  await evaluate('document.querySelector("#switch").click(); document.querySelector("input[name=student]").value="20260001"; document.querySelector("input[name=password]").value="smoke-test-only"; document.querySelector("#dialog-content form").requestSubmit(document.querySelector("#dialog-content .primary"))');
   await until('document.querySelectorAll("#posts .student-post").length === 1');
   assert.equal(await evaluate('document.querySelector("#entry").textContent'),'我的资料');
   await until('!document.querySelector("#popular-wall").hidden');

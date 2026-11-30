@@ -2,7 +2,7 @@
 // Print the credentials in effect locally, or generate environment hashes for a hosted deployment.
 // Usage:
 //   node scripts/credentials.mjs show [--data-dir data]
-//   node scripts/credentials.mjs hash --password campus1234 [--student 20269999] [--delegate 20260000]
+//   node scripts/credentials.mjs hash --password <密码> [--student 20269999] [--delegate 20260000]
 import fs from 'node:fs';
 import path from 'node:path';
 import { webcrypto } from 'node:crypto';
@@ -47,7 +47,7 @@ if (args[0] === 'hash') {
   const dataDir = path.resolve(root, flags['data-dir'] || flags.dir || fs.readFileSync(path.join(root, '.campus-data-dir'), 'utf8').trim());
   const file = path.join(dataDir, 'credentials.json');
   if (!fs.existsSync(file)) {
-    console.log('未找到 ' + file + '；本地服务会使用默认密码 campus1234。');
+    console.log('未找到 ' + file + '；下次启动本地服务会随机生成密码并写入该文件。');
   } else {
     const credentials = JSON.parse(fs.readFileSync(file, 'utf8'));
     console.log('凭据文件      ' + file);

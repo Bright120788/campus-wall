@@ -106,12 +106,28 @@ async function makeHash(password) {
 }
 
 const credentialsFile = path.join(dataDir, 'credentials.json');
-const fallbackCredentials = {
-  adminPassword: process.env.ADMIN_PASSWORD || 'campus1234',
-  delegatePassword: process.env.DELEGATE_PASSWORD || 'campus1234',
-  studentPassword: process.env.STUDENT_PASSWORD || 'campus1234',
+// No shipped default password: a fresh checkout generates one and prints where it lives,
+// so a public deployment can never be reached with a password that is in the README.
+function generatePassword() {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = webcrypto.getRandomValues(new Uint8Array(14));
+  return Array.from(bytes, byte => alphabet[byte % alphabet.length]).join('');
+}
+const generated = {
+  adminPassword: process.env.ADMIN_PASSWORD || generatePassword(),
+  delegatePassword: process.env.DELEGATE_PASSWORD || generatePassword(),
+  studentPassword: process.env.STUDENT_PASSWORD || generatePassword(),
 };
-if (!fs.existsSync(credentialsFile)) fs.writeFileSync(credentialsFile, JSON.stringify(fallbackCredentials, null, 2));
+const fallbackCredentials = generated;
+if (!fs.existsSync(credentialsFile)) {
+  fs.writeFileSync(credentialsFile, JSON.stringify(fallbackCredentials, null, 2));
+  console.log(`已生成新的本地密码并写入 ${credentialsFile}`);
+  if (!process.env.HIDE_CREDENTIALS) {
+    console.log(`  站点所有者 ${generated.adminPassword}`);
+    console.log(`  代理管理员 ${generated.delegatePassword}`);
+    console.log(`  测试学生   ${generated.studentPassword}`);
+  }
+}
 function readCredentials() {
   try { return { ...fallbackCredentials, ...JSON.parse(fs.readFileSync(credentialsFile, 'utf8')) }; }
   catch { return fallbackCredentials; }
@@ -143,19 +159,24 @@ if (!rosterCount) {
 }
 // Keep the two staff accounts usable from the front door too, but only rewrite a hash
 // when it no longer matches credentials.json (never rotate salts on every start).
-for (const [student, password, role] of [
-  ['20269999', initialCredentials.adminPassword, 'owner'],
-  ['20260000', initialCredentials.delegatePassword, 'delegate'],
-]) {
-  const row = db.prepare('SELECT password FROM roster WHERE student=?').get(student);
-  if (!row) continue;
-  const [salt, expected] = String(row.password || '').split(':');
-  const matches = row.password && salt && expected && await pbkdf2(password, salt) === expected;
-  if (!matches) {
-    db.prepare('UPDATE roster SET password=? WHERE student=?').run(await hashFor(password, role), student);
-    console.log(`已把 ${student} 的密码同步为 credentials.json 中的 ${role === 'owner' ? '站点所有者' : '代理管理员'}密码`);
+// Runs at boot and again whenever credentials.json changes, so an edited password
+// cannot leave the roster row accepting the old one.
+async function syncStaffPasswords(credentials) {
+  for (const [student, password, role] of [
+    ['20269999', credentials.adminPassword, 'owner'],
+    ['20260000', credentials.delegatePassword, 'delegate'],
+  ]) {
+    const row = db.prepare('SELECT password FROM roster WHERE student=?').get(student);
+    if (!row) continue;
+    const [salt, expected] = String(row.password || '').split(':');
+    const matches = row.password && salt && expected && await pbkdf2(password, salt) === expected;
+    if (!matches) {
+      db.prepare('UPDATE roster SET password=? WHERE student=?').run(await hashFor(password, role), student);
+      console.log(`已把 ${student} 的密码同步为 credentials.json 中的 ${role === 'owner' ? '站点所有者' : '代理管理员'}密码`);
+    }
   }
 }
+await syncStaffPasswords(initialCredentials);
 
 
 function hasReturning(sql) {
@@ -235,6 +256,7 @@ async function currentEnv() {
   try { mtimeMs = fs.statSync(credentialsFile).mtimeMs; } catch {}
   if (mtimeMs !== credentialState.mtimeMs) {
     const credentials = readCredentials();
+    await syncStaffPasswords(credentials);
     credentialState = {
       mtimeMs,
       credentials,
