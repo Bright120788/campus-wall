@@ -208,6 +208,45 @@ async function route(request, env) {
     }
   }
 
+  const ip = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For')?.split(',')[0].trim() || 'local';
+  const maskedIp = async () => (await digest('ip:' + ip)).slice(0, 16);
+
+  // Fixed-window counters kept in the shared attempts table: one round trip, works on
+  // D1, and enough to blunt floods and accidental loops. The regression suite sets
+  // CAMPUS_RATE_LIMIT=off and then raises a single limit to prove the 429 path.
+  async function allow(name, limit, windowMs, subject = account?.student || 'ip:' + ip) {
+    if (env.CAMPUS_RATE_LIMIT === 'off') return true;
+    const override = Number(env['CAMPUS_RATE_' + name.toUpperCase()]);
+    if (Number.isFinite(override) && override > 0) limit = override;
+    const window = Math.floor(now / windowMs);
+    const bucket = await digest(name + ':' + subject + ':' + window);
+    const row = await stmt(
+      'INSERT INTO attempts(bucket,count,expires) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=count+1 RETURNING count',
+      bucket, (window + 1) * windowMs
+    ).first();
+    return (row?.count ?? 0) <= limit;
+  }
+
+  // Security-relevant events only: who did what, from where, and whether it worked.
+  // Message bodies and passwords never enter this table.
+  async function audit(action, outcome = 'ok', target = null, detail = null, actor = null) {
+    try {
+      await stmt(
+        'INSERT INTO audit_log(at,actor,role,action,target,outcome,ip,detail) VALUES(?,?,?,?,?,?,?,?)',
+        now,
+        actor ?? account?.student ?? adminSession?.delegate ?? (owner ? 'owner' : null),
+        admin ? 'admin' : account ? 'student' : 'guest',
+        action,
+        target === null ? null : String(target).slice(0, 80),
+        outcome,
+        await maskedIp(),
+        detail === null ? null : String(detail).slice(0, 200)
+      ).run();
+    } catch {
+      // Auditing must never break the request it observes (old DB without migration 0017).
+    }
+  }
+
   if (!write && path === '/api/status') {
     // Public, aggregate-only: lets two URLs prove whether they share one database.
     let instance = null;
@@ -275,6 +314,17 @@ async function route(request, env) {
     }
     return json({ users, next: results.length === 500 || results.length === 0 ? null : users.at(-1)?.student ?? null });
   }
+  if (!write && path === '/api/admin/audit') {
+    // Read-only security trail for the administrators themselves.
+    if (!admin) return error('需要管理员权限', 403);
+    const raw = Number(url.searchParams.get('limit') ?? 50);
+    const limit = Number.isFinite(raw) ? Math.min(Math.max(Math.trunc(raw), 1), 200) : 50;
+    const before = Number(url.searchParams.get('before') ?? 0);
+    const { results } = Number.isFinite(before) && before > 0
+      ? await stmt('SELECT id,at,actor,role,action,target,outcome,ip,detail FROM audit_log WHERE id<? ORDER BY id DESC LIMIT ?', before, limit).all()
+      : await stmt('SELECT id,at,actor,role,action,target,outcome,ip,detail FROM audit_log ORDER BY id DESC LIMIT ?', limit).all();
+    return json({ entries: results, next: results.length === limit ? results.at(-1)?.id ?? null : null });
+  }
   if (!write && path === '/api/admin/export') {
     // Full, admin-only data dump so the content can be backed up before any migration.
     // Session tables are deliberately excluded: they are credentials, not content.
@@ -291,6 +341,7 @@ async function route(request, env) {
       ...posts.filter(post => post.image_key).map(post => ({ key: post.image_key, kind: 'posts', id: post.id })),
       ...stickers.filter(sticker => sticker.image_key).map(sticker => ({ key: sticker.image_key, kind: 'stickers', id: sticker.id })),
     ];
+    await audit('export', 'ok', null, roster.length + ' 人 / ' + posts.length + ' 帖');
     return json({
       version: 1,
       exportedAt: now,
@@ -508,6 +559,20 @@ async function route(request, env) {
   try { data = JSON.parse(raw); } catch { return error('数据格式无效'); }
   if (!data || typeof data !== 'object') return error('数据格式无效');
 
+  // Per-account publish/comment/message ceilings. Login, resets and roster reports keep
+  // their own IP-based counters above; these cover the remaining write endpoints.
+  const limits = [
+    [/^\/api\/(posts|stickers)$/, 'publish', 60, 3600000],
+    [/^\/api\/posts\/comments$/, 'comment', 240, 3600000],
+    [/^\/api\/messages$/, 'message', 120, 3600000],
+    [/^\/api\/profile$/, 'profile', 30, 3600000],
+  ];
+  for (const [pattern, name, limit, windowMs] of limits) {
+    if (!pattern.test(path)) continue;
+    if (!await allow(name, limit, windowMs)) return error('操作过于频繁，请稍后再试', 429);
+    break;
+  }
+
   if (moderation) {
     if (!Number.isSafeInteger(data.id) || data.id < 1) return error('编号无效');
     if (path === '/api/admin/posts/delete') {
@@ -516,13 +581,16 @@ async function route(request, env) {
         stmt('SELECT deleted_at FROM posts WHERE id=?', data.id),
       ]);
       const post = lookup.results[0];
-      return post ? json({ ok: true, deletedAt: post.deleted_at }) : error('投稿不存在', 404);
+      if (!post) return error('投稿不存在', 404);
+      await audit('post.delete', 'ok', data.id);
+      return json({ ok: true, deletedAt: post.deleted_at });
     }
     const removed = await stmt('DELETE FROM stickers WHERE id=? RETURNING image_key', data.id).first();
     if (removed?.image_key) {
       try { await env.BUCKET.delete(removed.image_key); }
       catch { console.error('Deleted campus item image could not be removed from storage'); }
     }
+    if (removed) await audit('sticker.delete', 'ok', data.id);
     return json({ ok: true });
   }
 
@@ -533,6 +601,7 @@ async function route(request, env) {
       stmt('INSERT INTO revoked_admins(student,revoked_at) VALUES(?,?) ON CONFLICT(student) DO NOTHING', delegate.student, now),
       stmt('DELETE FROM admin_sessions WHERE delegate=?', delegate.student),
     ]);
+    await audit('admin.revoke', 'ok', delegate.student);
     return json({ ok:true });
   }
   if (path === '/api/admin/team/chat') {
@@ -573,6 +642,7 @@ async function route(request, env) {
         : stmt('DELETE FROM admin_sessions WHERE delegate=? AND token<>?', delegate.student, adminHash),
     ].filter(Boolean);
     await db.batch(commands);
+    await audit('credentials.rotate', 'ok', role);
     return json({ ok: true, role });
   }
 
@@ -607,6 +677,7 @@ async function route(request, env) {
       await digest(code), expires, data.id, protectedStudent, now
     ).run();
     if (result.meta.changes !== 1) return error('申请不可处理，或已有有效重置码', 409);
+    await audit('reset.issue', 'ok', data.id);
     return json({ code, expires });
   }
   if (path === '/api/password-resets/complete') {
@@ -626,7 +697,9 @@ async function route(request, env) {
       stmt('DELETE FROM sessions WHERE student=? AND EXISTS (SELECT 1 FROM roster WHERE student=? AND password=?)', student, student, stored),
       stmt('DELETE FROM password_resets WHERE student=? AND code_hash=? AND EXISTS (SELECT 1 FROM roster WHERE student=? AND password=?)', student, codeHash, student, stored),
     ]);
-    return updated.meta.changes === 1 ? json({ ok: true }) : invalid();
+    if (updated.meta.changes !== 1) return invalid();
+    await audit('reset.complete', 'ok', student);
+    return json({ ok: true });
   }
 
   if (path === '/api/roster-reports') {
@@ -654,7 +727,9 @@ async function route(request, env) {
     if (!Number.isSafeInteger(id) || id < 1 || !['approve','reject'].includes(decision)) return error('审核操作无效');
     if (decision === 'reject') {
       const result = await stmt('DELETE FROM roster_reports WHERE id=?', id).run();
-      return result.meta.changes === 1 ? json({ ok: true }) : error('该上报已处理', 409);
+      if (result.meta.changes !== 1) return error('该上报已处理', 409);
+      await audit('report.reject', 'ok', id);
+      return json({ ok: true });
     }
     const protectedStudent = env.CAMPUS_OWNER ? JSON.parse(env.CAMPUS_OWNER).student : '';
     const [, , removed] = await db.batch([
@@ -671,7 +746,9 @@ async function route(request, env) {
       ),
       stmt('DELETE FROM roster_reports WHERE id=? AND EXISTS (SELECT 1 FROM roster_report_approvals WHERE report_id=?)', id, id),
     ]);
-    return removed.meta.changes === 1 ? json({ ok: true }) : error('该上报已处理，或学号已注册、无法修改', 409);
+    if (removed.meta.changes !== 1) return error('该上报已处理，或学号已注册、无法修改', 409);
+    await audit('report.approve', 'ok', id);
+    return json({ ok: true });
   }
 
   if (path === '/api/roster') {
@@ -686,7 +763,9 @@ async function route(request, env) {
       batch.push(stmt('INSERT INTO roster(student,name,name_hash) VALUES(?,?,?) ON CONFLICT(student) DO NOTHING', student, await sealText(env, name), await nameHash(env, name)));
     }
     const results = await db.batch(batch);
-    return json({ added: results.reduce((sum, result) => sum + result.meta.changes, 0) });
+    const added = results.reduce((sum, result) => sum + result.meta.changes, 0);
+    await audit('roster.import', 'ok', null, '新增 ' + added + ' 条');
+    return json({ added });
   }
 
   if (path === '/api/register' || path === '/api/login') {
@@ -728,11 +807,13 @@ async function route(request, env) {
         if (created.meta.changes !== 1) return error('学号或密码错误', 401);
         const headers = new Headers();
         headers.append('Set-Cookie', setSession('campus_admin', session, adminTime, secureCookies));
+        await audit('admin.login', 'ok', student, null, student);
         return json({ profile: null, admin: true, adminSession: session, ownerAdmin: !delegated, delegateAdmin: !!delegated, delegateStudent: delegated ? student : null }, 200, headers);
       }
     }
     if (view === 'admin' && (special || delegated)) {
       // Do not fall through to the student login: administrators have their own password.
+      await audit('admin.login', 'fail', student, null, student);
       return special && !owner
         ? error('站点所有者需通过平台账号登录，只填密码无法进入后台。', 403)
         : error('管理员密码不正确。后台密码由服务端 credentials.json / CAMPUS_OWNER / CAMPUS_DELEGATE 决定，与学生密码不同。', 401);
@@ -748,11 +829,15 @@ async function route(request, env) {
       const updated = await stmt('UPDATE roster SET password=? WHERE student=? AND (name_hash IS ? OR name=?) AND password IS NULL', stored, student, requestedHash, name).run();
       verifiedHash = stored;
       if (updated.meta.changes !== 1) return error('无法注册，请尝试登录', 409);
+      await audit('register', 'ok', student, null, student);
     } else {
       const stored = special ? configured.studentHash : row?.password;
       const [salt, expected] = (stored || emptyHash).split(':');
       const actual = await passwordHash(password, salt);
-      if (!equal(expected, actual) || !stored) return error('学号或密码错误', 401);
+      if (!equal(expected, actual) || !stored) {
+        await audit('login', 'fail', student, null, student);
+        return error('学号或密码错误', 401);
+      }
       if (special) {
         row = await stmt(
           'INSERT INTO roster(student,name,name_hash) VALUES(?,?,?) ON CONFLICT(student) DO UPDATE SET name=excluded.name,name_hash=excluded.name_hash RETURNING name,nickname',
@@ -776,6 +861,7 @@ async function route(request, env) {
     if (inserted.meta.changes !== 1) return error('学号或密码错误', 401);
     const headers = new Headers();
     headers.append('Set-Cookie', setSession('campus_session', session, sessionTime, secureCookies));
+    await audit('login', 'ok', student, null, student);
     return json({ profile: { name: await openText(env, row.name), nickname: row.nickname }, admin: false, session }, 200, headers);
   }
 
@@ -824,7 +910,8 @@ async function route(request, env) {
     if (typeof data.nickname !== 'string' || data.nickname.trim().length > 20) return error('昵称最多 20 个字符');
     const nickname = data.nickname.trim();
     await stmt('UPDATE roster SET nickname=? WHERE student=?', nickname, account.student).run();
-    return json({ profile: { name: account.name, nickname } });
+    await audit('profile.update', 'ok', null, nickname ? '设置昵称' : '清空昵称');
+    return json({ profile: { name: await openText(env, account.name), nickname } });
   }
   if (path === '/api/posts/like') {
     if (!Number.isSafeInteger(data.id) || data.id < 1 || typeof data.liked !== 'boolean') return error('投稿或操作无效');
@@ -861,7 +948,7 @@ async function route(request, env) {
       account.student, body, identity, identity === 'nickname' ? account.nickname : null, now, data.post
     ).run();
     if (result.meta.changes !== 1) return error('投稿已删除或不存在', 404);
-    return json({ comment: {id:result.meta.last_row_id, body, created:now, likes:0, liked:0, author:identity === 'named' ? account.name : identity === 'nickname' ? account.nickname : null} }, 201);
+    return json({ comment: {id:result.meta.last_row_id, body, created:now, likes:0, liked:0, author:identity === 'named' ? await openText(env, account.name) : identity === 'nickname' ? account.nickname : null} }, 201);
   }
   if (imageEndpoint) {
     const sticker = path === '/api/stickers';

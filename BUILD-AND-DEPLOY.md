@@ -95,6 +95,31 @@
 - 与 Node 脚本的互通已验证：用 `db-crypt encrypt` 加密的库，Worker 用 `CAMPUS_DATA_KEY` 启动后登录仍能拿到正确的中文姓名（逐字与原值一致），说明 WebCrypto 与 `node:crypto` 的密文格式一致。
 - 验证：`node scripts/session-test.mjs` 现为 248 项断言，整个回归在 `CAMPUS_DATA_KEY` 开启下运行，覆盖"名册导入后库里是 `enc:v1:` 密文且不含明文""`name_hash` 为 64 位十六进制""按姓名注册校验""后台检索返回明文姓名""上报审核入名册仍为密文""密码重置存密文并可完成"。`db-crypt` 在 `data/` 副本上实测：加密 10 条 → 状态 10 密文/0 明文 → 解密 10 条 → 0 密文/10 明文。
 
+## 接口限流与操作审计（2026-12-01）
+
+限流全部落在既有的 `attempts(bucket,count,expires)` 表上，一个固定窗口计数、一次写库完成，不依赖内存状态，多实例共享同一份 D1 也成立：
+
+| 场景 | 额度 | 维度 |
+| --- | --- | --- |
+| 登录 / 注册（学生与后台） | 60 次 / 15 分钟；同一学号 12 次 | IP + 学号 |
+| 找回密码申请 | 20 次 / 小时 | IP |
+| 名册上报 | 20 次 / 小时 | IP |
+| 投稿 / 贴图 | 60 次 / 小时 | 学号 |
+| 评论 | 240 次 / 小时 | 学号 |
+| 私信 | 120 次 / 小时 | 学号 |
+| 修改昵称 | 30 次 / 小时 | 学号 |
+
+- 超限统一返回 429 `操作过于频繁，请稍后再试` / `提交次数过多，请稍后再试`，客户端把提示显示在消息栏。
+- `CAMPUS_RATE_LIMIT=off` 关闭全部计数（回归测试默认关闭，否则整轮用例的登录次数会撞上限）；`CAMPUS_RATE_<名称>` 可单独改某个上限，例如 `CAMPUS_RATE_COMMENT=2`，供测试验证 429 路径。
+
+审计表 `audit_log(id,at,actor,role,action,target,outcome,ip,detail)`（迁移 `drizzle/0017_audit_log.sql`）：
+
+- 记录的动作：`login`、`admin.login`（成功与失败）、`register`、`credentials.rotate`、`roster.import`、`post.delete`、`sticker.delete`、`admin.revoke`、`export`、`reset.issue`、`reset.complete`、`report.approve`、`report.reject`、`profile.update`。
+- `actor` 是学号，`role` 是 `admin`/`student`/`guest`，`ip` 存 `SHA-256("ip:"+IP)` 的前 16 个十六进制字符（可聚类、不可反查），`detail` 只放计数类说明，**从不写入正文、姓名或密码**。
+- 写入是 best-effort：没有 0017 迁移的旧库、或审计本身出错，都不会影响原请求。
+- 读取接口 `GET /api/admin/audit?limit=50&before=<id>`（仅后台），按时间倒序分页；后台界面「操作日志」按钮直接展示。
+- 验证：`node scripts/session-test.mjs` 现为 260 项断言，新增"评论第 3 次 429""学生读审计 403""审计含 login/register/credentials.rotate/roster.import/reset.issue""审计行不含密码"。
+
 ## 多账号可见性与数据源诊断（2026-11-30）
 
 - 真实 Worker 回归覆盖三个账号读取相同公共投稿列表、实名/匿名/昵称投稿及 24 条分页边界；未发现按作者隔离投稿的逻辑。

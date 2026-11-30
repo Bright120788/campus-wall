@@ -5,6 +5,8 @@ import worker from '../worker.mjs';
 import { createSessionFixture } from './session-fixture.mjs';
 
 const { db, env, password } = await createSessionFixture();
+// 限流默认关闭，专门用例里再打开并把上限调小；否则整轮回归的登录次数会撞上限。
+env.CAMPUS_RATE_LIMIT='off';
 const origin = 'https://campus.example.test';
 const ownerHeaders = {'oai-authenticated-user-email':'owner@example.test','oai-authenticated-user-id':'trusted-owner'};
 let assertions=0;
@@ -230,5 +232,23 @@ try {
   const gatewayToken=(await gatewayLogin.json()).adminSession;
   await expect('me',{view:'admin',token:gatewayToken,authorization:gatewayJwt,headers:ownerHeaders});
   await expect('logout',{view:'admin',token:gatewayToken,headers:ownerHeaders,data:{}});
+  env.CAMPUS_RATE_LIMIT='on'; env.CAMPUS_RATE_COMMENT='2';
+  const limiter=(await (await call('login',{data:{student:'s1',password}})).json()).session;
+  await expect('posts',{token:limiter,data:{body:'限流测试投稿',identity:'named'}},201);
+  const throttlePost=db.prepare('SELECT MAX(id) AS id FROM posts').get().id;
+  const comment=()=>call('posts/comments',{token:limiter,data:{post:throttlePost,body:'限流测试',identity:'named'}});
+  assert.equal((await comment()).status,201); assert.equal((await comment()).status,201); assert.equal((await comment()).status,429); assertions+=3;
+  delete env.CAMPUS_RATE_COMMENT; env.CAMPUS_RATE_LIMIT='off';
+  // 审计：登录、注册、改密码、导入、删除都留痕，且不含密码或正文。
+  const trail=await (await call('admin/audit',{view:'admin',token:rotateOwner.token,headers:ownerHeaders})).json();
+  const actions=trail.entries.map(entry=>entry.action);
+  assert.ok(actions.includes('login'),'audit must record logins'); assertions++;
+  assert.ok(actions.includes('register'),'audit must record registrations'); assertions++;
+  assert.ok(actions.includes('credentials.rotate'),'audit must record password rotation'); assertions++;
+  assert.ok(actions.includes('roster.import'),'audit must record roster imports'); assertions++;
+  assert.ok(actions.includes('reset.issue'),'audit must record reset codes'); assertions++;
+  assert.equal((await call('admin/audit',{token:limiter})).status,403,'only admins may read the audit log'); assertions++;
+  assert.ok(trail.entries.every(entry=>entry.role&&entry.action&&entry.at>0),'audit rows must carry role/action/time'); assertions++;
+  assert.ok(trail.entries.every(entry=>!/password|Enc9xPassw0rd|Report9xPass/.test(String(entry.detail||''))),'audit details must not hold passwords'); assertions++;
   console.log(`PASS: ${assertions} real-worker session assertions; SQLite :memory: + in-memory R2; no persistent data touched.`);
 } finally { db.close(); }

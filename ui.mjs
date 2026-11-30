@@ -16,7 +16,7 @@ export const page = `<!doctype html>
 <section class="popular-wall side-card" id="popular-wall" hidden aria-labelledby="popular-title"><span class="section-kicker">TRENDING NOW</span><h2 id="popular-title">大家都在看 <span aria-hidden="true">↗</span></h2><ol id="popular-posts" class="popular-list" aria-live="polite"></ol><p class="message" id="popular-message" role="status"></p></section>
 <section class="side-card guide-card" id="community-guide"><span class="section-kicker">A LITTLE REMINDER</span><h2>让好好说话，成为日常</h2><ul><li><span>01</span><div><strong>真诚分享，友善交流</strong><p>尊重不同的声音，也珍惜每一份表达。</p></div></li><li><span>02</span><div><strong>保护自己，也保护他人</strong><p>不公开个人隐私，不传播未经证实的信息。</p></div></li><li><span>03</span><div><strong>有问题，我们在这里</strong><p>遇到困难或不合适的内容，及时联系管理员。</p></div></li></ul><div class="support-actions" id="support-actions"><button class="quiet" id="feedback">意见反馈 ↗</button><button class="quiet" id="contact-admin">联系管理员 ↗</button><button class="quiet" id="roster-report">上报名册问题 ↗</button><button class="quiet" id="my-support" hidden>我的反馈与私信 ↗</button></div></section>
 <div class="sidebar-caption">BE KIND. BE REAL. BE YOU.<span>我们的校园，我们的故事。</span></div></aside></div>
-<section class="wall" id="admin-panel" hidden aria-labelledby="admin-title"><div class="wall-head"><div><h1 id="admin-title">名册管理</h1><p id="admin-sub">请使用管理员密码登录。</p></div></div><div class="admin-actions"><button class="primary" id="admin" hidden>导入名册</button><a class="quiet" id="owner-signin" href="/signin-with-chatgpt?return_to=%2Fadmin" target="_top">使用站点所有者账号登录</a><button class="quiet" id="admin-login">学号和密码登录</button><button class="quiet" id="admin-team" hidden>管理员管理</button><button class="quiet" id="admin-password" hidden>修改后台密码</button><button class="quiet" id="owner-chat" hidden>私信站点所有者</button><button class="quiet" id="admin-posts" hidden>全部投稿</button><button class="quiet" id="admin-users" hidden>用户列表</button><button class="quiet" id="admin-stickers" hidden>贴图区管理</button><button class="quiet" id="admin-support" hidden>反馈与私信</button><button class="quiet" id="admin-reports" hidden>审核名册上报</button><button class="quiet" id="admin-logout" hidden>退出后台</button></div><section class="admin-content" id="admin-content" aria-labelledby="dialog-title" hidden></section></section>
+<section class="wall" id="admin-panel" hidden aria-labelledby="admin-title"><div class="wall-head"><div><h1 id="admin-title">名册管理</h1><p id="admin-sub">请使用管理员密码登录。</p></div></div><div class="admin-actions"><button class="primary" id="admin" hidden>导入名册</button><a class="quiet" id="owner-signin" href="/signin-with-chatgpt?return_to=%2Fadmin" target="_top">使用站点所有者账号登录</a><button class="quiet" id="admin-login">学号和密码登录</button><button class="quiet" id="admin-team" hidden>管理员管理</button><button class="quiet" id="admin-password" hidden>修改后台密码</button><button class="quiet" id="owner-chat" hidden>私信站点所有者</button><button class="quiet" id="admin-posts" hidden>全部投稿</button><button class="quiet" id="admin-users" hidden>用户列表</button><button class="quiet" id="admin-stickers" hidden>贴图区管理</button><button class="quiet" id="admin-support" hidden>反馈与私信</button><button class="quiet" id="admin-reports" hidden>审核名册上报</button><button class="quiet" id="admin-audit" hidden>操作日志</button><button class="quiet" id="admin-logout" hidden>退出后台</button></div><section class="admin-content" id="admin-content" aria-labelledby="dialog-title" hidden></section></section>
 </main>
 <footer class="shell site-footer"><a href="/">十一校园墙 <span>让每一种校园生活，都有回响。</span></a><div>北京十一学校 · 学生交流社区 <a href="/admin">管理入口 ↗</a></div></footer>
 
@@ -211,6 +211,7 @@ function render() {
   $('admin-users').hidden = !admin;
   $('admin-stickers').hidden = !admin;
   $('admin-reports').hidden = !admin;
+  $('admin-audit').hidden = !admin;
   $('my-support').hidden = !profile;
   $('admin-sub').textContent = admin ? '选择下方功能进行管理。' : '请使用管理员密码登录。';
   $('inbox').hidden = !profile;
@@ -1293,6 +1294,60 @@ function showAdminUsers() {
 }
 
 $('admin-users').onclick = showAdminUsers;
+
+const auditLabels = {
+  login:'登录', 'admin.login':'后台登录', register:'注册', 'post.delete':'删除投稿', 'sticker.delete':'删除贴图',
+  'admin.revoke':'移除管理员', 'credentials.rotate':'修改后台密码', 'roster.import':'导入名册', export:'导出数据',
+  'reset.issue':'发放重置码', 'reset.complete':'完成密码重置', 'report.approve':'通过名册上报', 'report.reject':'驳回名册上报',
+  'profile.update':'修改昵称',
+};
+
+function showAudit() {
+  $('dialog-title').textContent = '操作日志';
+  $('dialog-content').innerHTML = '<div class="messages audit-log" aria-live="polite"></div><button class="quiet more" type="button" hidden>加载更多</button>';
+  $('message').textContent = '';
+  showPanel();
+  const list = $('dialog-content').querySelector('.audit-log');
+  const more = $('dialog-content').querySelector('.more');
+  let cursor = null;
+
+  async function load(append = false) {
+    if (!append) list.replaceChildren();
+    more.disabled = true;
+    $('message').textContent = '正在加载…';
+    try {
+      const result = await api('admin/audit' + (cursor ? '?before=' + cursor : ''));
+      if (!list.isConnected) return;
+      for (const entry of result.entries) {
+        const row = document.createElement('div');
+        row.className = 'card';
+        const head = document.createElement('p');
+        head.textContent = new Date(entry.at).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai'}) + ' · ' +
+          (entry.actor ?? '访客') + ' · ' + (auditLabels[entry.action] ?? entry.action) +
+          (entry.target ? ' · ' + entry.target : '');
+        const detail = document.createElement('p');
+        detail.className = 'chat-meta';
+        detail.textContent = (entry.outcome === 'ok' ? '成功' : '失败') + (entry.detail ? ' · ' + entry.detail : '');
+        row.append(head, detail);
+        list.append(row);
+      }
+      cursor = result.next;
+      more.hidden = !cursor;
+      $('message').textContent = list.children.length ? '' : '还没有记录。';
+    } catch (err) {
+      if (!list.isConnected) return;
+      $('message').textContent = err.message;
+      more.hidden = true;
+    } finally {
+      if (list.isConnected) more.disabled = false;
+    }
+  }
+
+  more.onclick = () => { if (cursor) void load(true); };
+  void load();
+}
+
+$('admin-audit').onclick = showAudit;
 
 function showAdminContent(kind) {
   const isPost = kind === 'posts';
