@@ -111,14 +111,17 @@ async function route(request, env) {
   const cookieSession = request.headers.get('Cookie')?.match(/(?:^|;\s*)campus_session=([a-f0-9]{64})(?:;|$)/)?.[1];
   const cookieAdmin = request.headers.get('Cookie')?.match(/(?:^|;\s*)campus_admin=([a-f0-9]{64})(?:;|$)/)?.[1];
   // A hosting gateway may replace Authorization and retain an old cookie.
-  // Explicit app credentials are authoritative: never silently switch identities.
+  // Authorization is therefore only an app credential when it has our token shape;
+  // anything else is the platform's own identity header and must be ignored, never
+  // rejected — the gateway injects it on every request, public ones included.
   const headerToken = request.headers.get('X-Campus-Token');
-  const authorization = request.headers.get('Authorization');
-  const bearer = authorization?.startsWith('Bearer ') ? authorization.slice(7) : undefined;
-  // An explicitly supplied app credential is authoritative even when malformed:
-  // never fall back to a cookie, which could silently authenticate another account.
+  const authorization = (request.headers.get('Authorization') || '').trim();
+  const bearer = /^Bearer\s+([a-f0-9]{64})$/i.exec(authorization)?.[1];
+  // X-Campus-Token is ours alone: a malformed value fails closed instead of falling
+  // back to a cookie that could silently authenticate another account.
+  if (headerToken !== null && !/^[a-f0-9]{64}$/.test(headerToken)) return error('登录凭证无效，请重新登录', 401);
   const portableToken = headerToken !== null ? headerToken : bearer;
-  if (portableToken !== undefined && !/^[a-f0-9]{64}$/.test(portableToken)) return error('登录凭证无效，请重新登录', 401);
+
   const token = view === 'admin' ? undefined : portableToken ?? cookieSession;
   const tokenHash = token && await digest(token);
   const account = tokenHash && await stmt('SELECT r.student,r.name,r.nickname FROM sessions s JOIN roster r ON r.student=s.student WHERE s.token=? AND s.expires>?', tokenHash, now).first();
