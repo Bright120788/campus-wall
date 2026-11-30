@@ -29,6 +29,16 @@ const assets = {
   '/app.js': [client, 'text/javascript'],
 };
 
+// Content tag for conditional GETs; computed once per isolate, not per request.
+const assetTags = new Map();
+async function assetTag(path, body) {
+  if (!assetTags.has(path)) {
+    const bytes = typeof body === 'string' ? encoder.encode(body) : body;
+    assetTags.set(path, '"' + hex(await crypto.subtle.digest('SHA-256', bytes)).slice(0, 16) + '"');
+  }
+  return assetTags.get(path);
+}
+
 async function passwordHash(password, salt) {
   const key = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: encoder.encode(salt), iterations: 100000 }, key, 256);
@@ -145,13 +155,25 @@ async function route(request, env) {
   const secureCookies = url.protocol === 'https:';
   if (request.method === 'GET' && Object.hasOwn(assets, path)) {
     const [body, type] = assets[path];
-    return new Response(body, { headers: {
+    const headers = new Headers({
       'Content-Type': type === 'image/png' ? type : type + '; charset=utf-8',
-      'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'same-origin',
       'Content-Security-Policy': "default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'",
-    } });
+    });
+    // The page is composed from live data, so it must never be replayed from cache.
+    // Styles, scripts and the logo are immutable per deploy: hand out an ETag and let
+    // the browser revalidate cheaply (304) instead of re-downloading on every visit.
+    if (type === 'text/html') {
+      headers.set('Cache-Control', 'no-store');
+    } else {
+      headers.set('Cache-Control', 'no-cache');
+      const tag = await assetTag(path, body);
+      headers.set('ETag', tag);
+      const ifNoneMatch = request.headers.get('If-None-Match') || '';
+      if (ifNoneMatch.split(',').some(value => value.trim() === tag)) return new Response(null, { status: 304, headers });
+    }
+    return new Response(body, { headers });
   }
   if (!path.startsWith('/api/')) return error('页面不存在', 404);
   const write = request.method === 'POST';
