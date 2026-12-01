@@ -136,9 +136,10 @@
 
 - `POST /api/admin/encrypt-names`（仅后台）：把 `roster`、`roster_reports`、`roster_report_approvals`、`password_resets` 里未加密的姓名就地封成 `enc:v1:` 密文，同时补齐 `name_hash` 盲索引；返回 `{ok:true, changed, tables:{...}}`。
 - 已加密的行按 `name NOT LIKE 'enc:v1:%'` 过滤，因此重复执行是空操作（`changed: 0`）；没配 `CAMPUS_DATA_KEY` 时返回 409 `尚未配置 CAMPUS_DATA_KEY，无法加密姓名`，不会写坏数据。
+- **配置密钥后不需要手动操作**：首次访问 `/api/status` 时（页面启动必然请求）自动执行一次存量升级，用 `site_meta.names_sealed` 认领，多实例/并发也只会跑一次，升级条数记入审计（`data.encrypt`，detail 形如 `自动升级 roster=10 …`）。想自己掌控时机就把 `CAMPUS_AUTO_SEAL=off`，再点后台的「加密已有姓名」按钮。
 - 后台界面「加密已有姓名」按钮调用同一接口，成功后提示条显示加密条数；操作记入审计（`data.encrypt`，detail 形如 `roster=10 …`）。
-- 正确顺序：平台环境变量设置 `CAMPUS_DATA_KEY`（`node scripts/db-crypt.mjs key` 生成 32 字节 base64）→ 重新发布 → 进后台点「加密已有姓名」。密钥一旦丢失，已加密的姓名不可恢复，请与数据库备份分开保存。
-- 验证：回归 275 项断言，新增"学生调用 403""明文行全部封存且 `changed` 等于明文条数""blind index 全部补齐""第二次调用 0 变更""无密钥 409""审计出现 `data.encrypt`"。
+- 正确顺序：平台环境变量设置 `CAMPUS_DATA_KEY`（`node scripts/db-crypt.mjs key` 生成 32 字节 base64）→ 重新发布 → 打开站点即可，姓名自动升级为密文。密钥一旦丢失，已加密的姓名不可恢复，请与数据库备份分开保存。
+- 验证：回归 278 项断言，新增"学生调用 403""明文行全部封存且 `changed` 等于明文条数""blind index 全部补齐""第二次调用 0 变更""无密钥 409""审计出现 `data.encrypt`""首次访问自动封存遗留明文并留下 `names_sealed` 标记""有标记后不再重复封存"。
 
 ## 多账号可见性与数据源诊断（2026-11-30）
 

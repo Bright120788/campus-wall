@@ -45,6 +45,8 @@ const env = {
   ADMIN_EMAIL:'owner@example.test',
   // 32-byte key so the suite exercises real AES-GCM encryption and the name blind index.
   CAMPUS_DATA_KEY:Buffer.from('campus-wall-fixture-test-key-32b').toString('base64'),
+  // 自动升级历史明文会干扰下面的逐条断言，测试里显式关闭、在专门用例中再打开。
+  CAMPUS_AUTO_SEAL:'off',
   CAMPUS_OWNER:JSON.stringify({student:'owner',name:'Owner',adminHash:stored,studentHash:stored}),
   CAMPUS_DELEGATE:JSON.stringify({student:'delegate',hash:stored}),
 };
