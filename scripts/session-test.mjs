@@ -265,6 +265,16 @@ try {
   env.CAMPUS_DATA_KEY=keptKey;
   const afterSeal=await (await call('admin/audit',{view:'admin',token:rotateOwner.token,headers:ownerHeaders})).json();
   assert.ok(afterSeal.entries.some(entry=>entry.action==='data.encrypt'),'sealing must leave an audit entry'); assertions++;
+  // 配置密钥后的首次访问自动升级遗留明文（用 site_meta 认领，只跑一次）。
+  db.prepare("INSERT INTO roster(student,name,nickname) VALUES('auto1','遗留 明文','')").run();
+  db.prepare("DELETE FROM site_meta WHERE key='names_sealed'").run();
+  delete env.CAMPUS_AUTO_SEAL;
+  await call('status',{});
+  assert.ok(db.prepare('SELECT name FROM roster WHERE student=?').get('auto1').name.startsWith('enc:v1:'),'first request after enabling the key must seal leftover plaintext'); assertions++;
+  assert.ok(db.prepare("SELECT value FROM site_meta WHERE key='names_sealed'").get(),'sealing must leave a one-time marker'); assertions++;
+  db.prepare("INSERT INTO roster(student,name,nickname) VALUES('auto2','另一 明文','')").run();
+  await call('status',{});
+  assert.ok(!db.prepare('SELECT name FROM roster WHERE student=?').get('auto2').name.startsWith('enc:v1:'),'the marker must stop repeated seals'); assertions++;
   // ── 静态资源：页面不缓存，样式/脚本用 ETag 条件请求 ──
   const css=await worker.fetch(new Request(origin+'/style.css'),env);
   assert.equal(css.status,200); assert.equal(css.headers.get('cache-control'),'no-cache'); const etag=css.headers.get('etag'); assert.match(etag,/^"[a-f0-9]{16}"$/); assertions+=3;

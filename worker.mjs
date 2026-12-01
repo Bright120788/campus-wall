@@ -21,6 +21,7 @@ function json(data, status = 200, headers = {}) {
   return Response.json(data, { status, headers: responseHeaders });
 }
 const error = (message, status = 400) => json({ error: message }, status);
+let autoSealed = null;
 const assets = {
   '/': [page, 'text/html'],
   '/admin': [page, 'text/html'],
@@ -269,8 +270,59 @@ async function route(request, env) {
     }
   }
 
+  // 把历史明文姓名一次性升级为密文：按表扫描未加密的行就地封存，并补齐盲索引。
+  // 只有配置了 CAMPUS_DATA_KEY 才可能执行；重复调用是空操作。
+  async function sealPlaintextNames() {
+    const targets = [
+      ['roster', 'student'],
+      ['roster_reports', 'id'],
+      ['roster_report_approvals', 'id'],
+      ['password_resets', 'id'],
+    ];
+    const counts = {};
+    let changed = 0;
+    for (const [table, key] of targets) {
+      let rows = [];
+      try {
+        rows = (await stmt('SELECT ' + key + ' AS id,name FROM ' + table + " WHERE name IS NOT NULL AND name<>'' AND name NOT LIKE 'enc:v1:%'").all()).results;
+      } catch {
+        counts[table] = 0;
+        continue;
+      }
+      const statements = [];
+      for (const row of rows) {
+        statements.push(stmt('UPDATE ' + table + ' SET name=?, name_hash=? WHERE ' + key + '=?', await sealText(env, row.name), await nameHash(env, row.name), row.id));
+      }
+      if (statements.length) await db.batch(statements);
+      counts[table] = statements.length;
+      changed += statements.length;
+    }
+    return { changed, tables: counts };
+  }
+
+  // 配置密钥后的首次访问自动升级历史数据，用 site_meta 认领一次，避免并发重复执行；
+  // 想手动控制时把 CAMPUS_AUTO_SEAL 设为 off。
+  async function sealIfConfigured() {
+    if (!env?.CAMPUS_DATA_KEY || env.CAMPUS_AUTO_SEAL === 'off') return null;
+    autoSealed ??= (async () => {
+      try {
+        const claim = await stmt("INSERT INTO site_meta(key,value) VALUES('names_sealed',?) ON CONFLICT(key) DO NOTHING RETURNING key", String(now)).first();
+        if (!claim) return null;
+        const result = await sealPlaintextNames();
+        if (result.changed) {
+          await audit('data.encrypt', 'ok', result.changed + ' rows', '自动升级 ' + Object.entries(result.tables).map(([table, count]) => table + '=' + count).join(' '));
+        }
+        return result;
+      } catch {
+        return null;
+      }
+    })();
+    return autoSealed;
+  }
+
   if (!write && path === '/api/status') {
     // Public, aggregate-only: lets two URLs prove whether they share one database.
+    await sealIfConfigured();
     let instance = null;
     try {
       instance = (await stmt("SELECT value FROM site_meta WHERE key='instance'").first())?.value;
@@ -348,38 +400,12 @@ async function route(request, env) {
     return json({ entries: results, next: results.length === limit ? results.at(-1)?.id ?? null : null });
   }
   if (write && path === '/api/admin/encrypt-names') {
-    // 把已存在的明文姓名升级成密文（幂等）。配置了 CAMPUS_DATA_KEY 之后执行一次即可；
-    // 已经加密的行原样跳过，因此重复调用不会二次加密，也不会改动任何投稿内容。
+    // 手动入口：配置密钥后把已有明文姓名封存。与自动升级共用同一段逻辑。
     if (!admin) return error('需要管理员权限', 403);
     if (!env?.CAMPUS_DATA_KEY) return error('尚未配置 CAMPUS_DATA_KEY，无法加密姓名', 409);
-    const targets = [
-      ['roster', 'student'],
-      ['roster_reports', 'id'],
-      ['roster_report_approvals', 'id'],
-      ['password_resets', 'id'],
-    ];
-    const counts = {};
-    let changed = 0;
-    for (const [table, key] of targets) {
-      let rows = [];
-      try {
-        rows = (await stmt('SELECT ' + key + ' AS id,name FROM ' + table + " WHERE name IS NOT NULL AND name<>'' AND name NOT LIKE 'enc:v1:%'").all()).results;
-      } catch {
-        counts[table] = 0;
-        continue;
-      }
-      const statements = [];
-      for (const row of rows) {
-        const sealed = await sealText(env, row.name);
-        const hash = await nameHash(env, row.name);
-        statements.push(stmt('UPDATE ' + table + ' SET name=?, name_hash=? WHERE ' + key + '=?', sealed, hash, row.id));
-      }
-      if (statements.length) await db.batch(statements);
-      counts[table] = statements.length;
-      changed += statements.length;
-    }
-    await audit('data.encrypt', 'ok', changed + ' rows', Object.entries(counts).map(([table, count]) => table + '=' + count).join(' '));
-    return json({ ok: true, changed, tables: counts });
+    const result = await sealPlaintextNames();
+    await audit('data.encrypt', 'ok', result.changed + ' rows', Object.entries(result.tables).map(([table, count]) => table + '=' + count).join(' '));
+    return json({ ok: true, ...result });
   }
   if (!write && path === '/api/admin/export') {
     // Full, admin-only data dump so the content can be backed up before any migration.
