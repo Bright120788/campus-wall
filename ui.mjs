@@ -16,7 +16,7 @@ export const page = `<!doctype html>
 <section class="popular-wall side-card" id="popular-wall" hidden aria-labelledby="popular-title"><span class="section-kicker">TRENDING NOW</span><h2 id="popular-title">大家都在看 <span aria-hidden="true">↗</span></h2><ol id="popular-posts" class="popular-list" aria-live="polite"></ol><p class="message" id="popular-message" role="status"></p></section>
 <section class="side-card guide-card" id="community-guide"><span class="section-kicker">A LITTLE REMINDER</span><h2>让好好说话，成为日常</h2><ul><li><span>01</span><div><strong>真诚分享，友善交流</strong><p>尊重不同的声音，也珍惜每一份表达。</p></div></li><li><span>02</span><div><strong>保护自己，也保护他人</strong><p>不公开个人隐私，不传播未经证实的信息。</p></div></li><li><span>03</span><div><strong>有问题，我们在这里</strong><p>遇到困难或不合适的内容，及时联系管理员。</p></div></li></ul><div class="support-actions" id="support-actions"><button class="quiet" id="feedback">意见反馈 ↗</button><button class="quiet" id="contact-admin">联系管理员 ↗</button><button class="quiet" id="roster-report">上报名册问题 ↗</button><button class="quiet" id="my-support" hidden>我的反馈与私信 ↗</button></div></section>
 <div class="sidebar-caption">BE KIND. BE REAL. BE YOU.<span>我们的校园，我们的故事。</span></div></aside></div>
-<section class="wall" id="admin-panel" hidden aria-labelledby="admin-title"><div class="wall-head"><div><h1 id="admin-title">名册管理</h1><p id="admin-sub">请使用管理员密码登录。</p></div></div><div class="admin-actions"><button class="primary" id="admin" hidden>导入名册</button><a class="quiet" id="owner-signin" href="/signin-with-chatgpt?return_to=%2Fadmin" target="_top">使用站点所有者账号登录</a><button class="quiet" id="admin-login">学号和密码登录</button><button class="quiet" id="admin-team" hidden>管理员管理</button><button class="quiet" id="admin-password" hidden>修改后台密码</button><button class="quiet" id="owner-chat" hidden>私信站点所有者</button><button class="quiet" id="admin-posts" hidden>全部投稿</button><button class="quiet" id="admin-users" hidden>用户列表</button><button class="quiet" id="admin-stickers" hidden>贴图区管理</button><button class="quiet" id="admin-support" hidden>反馈与私信</button><button class="quiet" id="admin-reports" hidden>审核名册上报</button><button class="quiet" id="admin-audit" hidden>操作日志</button><button class="quiet" id="admin-logout" hidden>退出后台</button></div><section class="admin-content" id="admin-content" aria-labelledby="dialog-title" hidden></section></section>
+<section class="wall" id="admin-panel" hidden aria-labelledby="admin-title"><div class="wall-head"><div><h1 id="admin-title">名册管理</h1><p id="admin-sub">请使用管理员密码登录。</p></div></div><div class="admin-actions"><button class="primary" id="admin" hidden>导入名册</button><a class="quiet" id="owner-signin" href="/signin-with-chatgpt?return_to=%2Fadmin" target="_top">使用站点所有者账号登录</a><button class="quiet" id="admin-login">学号和密码登录</button><button class="quiet" id="admin-team" hidden>管理员管理</button><button class="quiet" id="admin-password" hidden>修改后台密码</button><button class="quiet" id="owner-chat" hidden>私信站点所有者</button><button class="quiet" id="admin-posts" hidden>全部投稿</button><button class="quiet" id="admin-users" hidden>用户列表</button><button class="quiet" id="admin-stickers" hidden>贴图区管理</button><button class="quiet" id="admin-support" hidden>反馈与私信</button><button class="quiet" id="admin-reports" hidden>审核名册上报</button><button class="quiet" id="admin-audit" hidden>操作日志</button><button class="quiet" id="admin-encrypt" hidden>加密已有姓名</button><button class="quiet" id="admin-logout" hidden>退出后台</button></div><section class="admin-content" id="admin-content" aria-labelledby="dialog-title" hidden></section></section>
 </main>
 <footer class="shell site-footer"><a href="/">十一校园墙 <span>让每一种校园生活，都有回响。</span></a><div>北京十一学校 · 学生交流社区 <a href="/admin">管理入口 ↗</a></div></footer>
 
@@ -212,6 +212,7 @@ function render() {
   $('admin-stickers').hidden = !admin;
   $('admin-reports').hidden = !admin;
   $('admin-audit').hidden = !admin;
+  $('admin-encrypt').hidden = !admin;
   $('my-support').hidden = !profile;
   $('admin-sub').textContent = admin ? '选择下方功能进行管理。' : '请使用管理员密码登录。';
   $('inbox').hidden = !profile;
@@ -1348,6 +1349,30 @@ function showAudit() {
 }
 
 $('admin-audit').onclick = showAudit;
+
+function showEncryptNames() {
+  $('dialog-title').textContent = '加密已有姓名';
+  $('dialog-content').innerHTML = '<p class="chat-meta">把名册、名册上报、密码重置记录里的明文姓名一次性换成 AES-256-GCM 密文，并补齐检索用的盲索引。已经加密的行会跳过，可以重复执行；没有配置数据密钥时无法进行。</p><button class="primary" id="encrypt-run" type="button">开始加密</button>';
+  $('message').textContent = '';
+  showPanel();
+  $('encrypt-run').onclick = async () => {
+    const button = $('encrypt-run');
+    button.disabled = true;
+    $('message').textContent = '正在加密…';
+    try {
+      const result = await api('admin/encrypt-names', {});
+      const text = result.changed ? '已加密 ' + result.changed + ' 条姓名。' : '没有需要加密的明文姓名。';
+      $('message').textContent = text;
+      setNotice(text);
+    } catch (err) {
+      $('message').textContent = err.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+}
+
+$('admin-encrypt').onclick = showEncryptNames;
 
 function showAdminContent(kind) {
   const isPost = kind === 'posts';

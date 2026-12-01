@@ -130,6 +130,16 @@
 - 若把前端放 CDN：页面里的 `/app.js`、`/style.css` 要改成 CDN 地址，并把 `img-src`/`script-src` 加到 CSP；接口域名不同的话还要按跨域规则配置 `Origin` 白名单。
 - 验证：`node scripts/session-test.mjs` 现为 267 项断言，新增"`/style.css` 返回 `no-cache` 与 16 位十六进制 ETag""带 `If-None-Match` 返回 304 且 body 为空""`/` 返回 `no-store` 且引用 `/app.js`"。
 
+## 存量姓名加密（2026-12-01）
+
+启用加密的线上库通常已经存着一批明文姓名，光设置 `CAMPUS_DATA_KEY` 不会自动转换它们（新写入的行才会加密）。为此提供一个幂等的后台接口：
+
+- `POST /api/admin/encrypt-names`（仅后台）：把 `roster`、`roster_reports`、`roster_report_approvals`、`password_resets` 里未加密的姓名就地封成 `enc:v1:` 密文，同时补齐 `name_hash` 盲索引；返回 `{ok:true, changed, tables:{...}}`。
+- 已加密的行按 `name NOT LIKE 'enc:v1:%'` 过滤，因此重复执行是空操作（`changed: 0`）；没配 `CAMPUS_DATA_KEY` 时返回 409 `尚未配置 CAMPUS_DATA_KEY，无法加密姓名`，不会写坏数据。
+- 后台界面「加密已有姓名」按钮调用同一接口，成功后提示条显示加密条数；操作记入审计（`data.encrypt`，detail 形如 `roster=10 …`）。
+- 正确顺序：平台环境变量设置 `CAMPUS_DATA_KEY`（`node scripts/db-crypt.mjs key` 生成 32 字节 base64）→ 重新发布 → 进后台点「加密已有姓名」。密钥一旦丢失，已加密的姓名不可恢复，请与数据库备份分开保存。
+- 验证：回归 275 项断言，新增"学生调用 403""明文行全部封存且 `changed` 等于明文条数""blind index 全部补齐""第二次调用 0 变更""无密钥 409""审计出现 `data.encrypt`"。
+
 ## 多账号可见性与数据源诊断（2026-11-30）
 
 - 真实 Worker 回归覆盖三个账号读取相同公共投稿列表、实名/匿名/昵称投稿及 24 条分页边界；未发现按作者隔离投稿的逻辑。
