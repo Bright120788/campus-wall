@@ -250,6 +250,21 @@ try {
   assert.equal((await call('admin/audit',{token:limiter})).status,403,'only admins may read the audit log'); assertions++;
   assert.ok(trail.entries.every(entry=>entry.role&&entry.action&&entry.at>0),'audit rows must carry role/action/time'); assertions++;
   assert.ok(trail.entries.every(entry=>!/password|Enc9xPassw0rd|Report9xPass/.test(String(entry.detail||''))),'audit details must not hold passwords'); assertions++;
+  // ── 存量明文姓名一次性加密（幂等、仅后台、缺密钥时拒绝） ──
+  const plainText=db.prepare("SELECT COUNT(*) AS n FROM roster WHERE name<>'' AND name NOT LIKE 'enc:v1:%'").get().n;
+  assert.ok(plainText>0,'fixture keeps plaintext rows so the upgrade path is covered'); assertions++;
+  assert.equal((await call('admin/encrypt-names',{token:limiter,data:{}})).status,403,'only admins may seal names'); assertions++;
+  const sealed=await (await call('admin/encrypt-names',{view:'admin',token:rotateOwner.token,headers:ownerHeaders,data:{}})).json();
+  assert.equal(sealed.changed,plainText,'every plaintext name must be sealed'); assertions++;
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM roster WHERE name<>'' AND name NOT LIKE 'enc:v1:%'").get().n,0); assertions++;
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM roster WHERE name<>'' AND (name_hash IS NULL OR name_hash='')").get().n,0,'sealing must also fill the blind index for every named row'); assertions++;
+  const resealed=await (await call('admin/encrypt-names',{view:'admin',token:rotateOwner.token,headers:ownerHeaders,data:{}})).json();
+  assert.equal(resealed.changed,0,'sealing again must change nothing'); assertions++;
+  const keptKey=env.CAMPUS_DATA_KEY; delete env.CAMPUS_DATA_KEY;
+  assert.equal((await call('admin/encrypt-names',{view:'admin',token:rotateOwner.token,headers:ownerHeaders,data:{}})).status,409,'sealing without a key must be refused'); assertions++;
+  env.CAMPUS_DATA_KEY=keptKey;
+  const afterSeal=await (await call('admin/audit',{view:'admin',token:rotateOwner.token,headers:ownerHeaders})).json();
+  assert.ok(afterSeal.entries.some(entry=>entry.action==='data.encrypt'),'sealing must leave an audit entry'); assertions++;
   // ── 静态资源：页面不缓存，样式/脚本用 ETag 条件请求 ──
   const css=await worker.fetch(new Request(origin+'/style.css'),env);
   assert.equal(css.status,200); assert.equal(css.headers.get('cache-control'),'no-cache'); const etag=css.headers.get('etag'); assert.match(etag,/^"[a-f0-9]{16}"$/); assertions+=3;

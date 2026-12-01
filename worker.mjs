@@ -347,6 +347,40 @@ async function route(request, env) {
       : await stmt('SELECT id,at,actor,role,action,target,outcome,ip,detail FROM audit_log ORDER BY id DESC LIMIT ?', limit).all();
     return json({ entries: results, next: results.length === limit ? results.at(-1)?.id ?? null : null });
   }
+  if (write && path === '/api/admin/encrypt-names') {
+    // 把已存在的明文姓名升级成密文（幂等）。配置了 CAMPUS_DATA_KEY 之后执行一次即可；
+    // 已经加密的行原样跳过，因此重复调用不会二次加密，也不会改动任何投稿内容。
+    if (!admin) return error('需要管理员权限', 403);
+    if (!env?.CAMPUS_DATA_KEY) return error('尚未配置 CAMPUS_DATA_KEY，无法加密姓名', 409);
+    const targets = [
+      ['roster', 'student'],
+      ['roster_reports', 'id'],
+      ['roster_report_approvals', 'id'],
+      ['password_resets', 'id'],
+    ];
+    const counts = {};
+    let changed = 0;
+    for (const [table, key] of targets) {
+      let rows = [];
+      try {
+        rows = (await stmt('SELECT ' + key + ' AS id,name FROM ' + table + " WHERE name IS NOT NULL AND name<>'' AND name NOT LIKE 'enc:v1:%'").all()).results;
+      } catch {
+        counts[table] = 0;
+        continue;
+      }
+      const statements = [];
+      for (const row of rows) {
+        const sealed = await sealText(env, row.name);
+        const hash = await nameHash(env, row.name);
+        statements.push(stmt('UPDATE ' + table + ' SET name=?, name_hash=? WHERE ' + key + '=?', sealed, hash, row.id));
+      }
+      if (statements.length) await db.batch(statements);
+      counts[table] = statements.length;
+      changed += statements.length;
+    }
+    await audit('data.encrypt', 'ok', changed + ' rows', Object.entries(counts).map(([table, count]) => table + '=' + count).join(' '));
+    return json({ ok: true, changed, tables: counts });
+  }
   if (!write && path === '/api/admin/export') {
     // Full, admin-only data dump so the content can be backed up before any migration.
     // Session tables are deliberately excluded: they are credentials, not content.
